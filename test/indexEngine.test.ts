@@ -52,6 +52,31 @@ test('exclude globs skip matching files', () => {
   assert.deepEqual([...engine.files.keys()], ['src/keep.ts']);
 });
 
+test('editor-style excludes (a directory and its /** form) drop the whole directory only', () => {
+  // What collectExcludePatterns() hands the engine for `**/node_modules: true`.
+  const engine = makeEngine({ exclude: ['**/node_modules', '**/node_modules/**', 'dist', 'dist/**'] });
+  engine.addFile('node_modules/pkg/index.js', 'function pkg() {}\n', { ...META, languageId: 'javascript' });
+  engine.addFile('packages/app/node_modules/x.js', 'function x() {}\n', { ...META, languageId: 'javascript' });
+  engine.addFile('dist/bundle.js', 'function bundle() {}\n', { ...META, languageId: 'javascript' });
+  engine.addFile('src/dist/x.js', 'function x() {}\n', { ...META, languageId: 'javascript' });
+  engine.addFile('src/node_modules_helper.ts', 'export const helper = 1;\n', META);
+  engine.addFile('src/keep.ts', 'export const keep = 1;\n', META);
+  // Bare `dist` is anchored to the root, like files.exclude: src/dist survives.
+  assert.deepEqual([...engine.files.keys()].sort(), [
+    'src/dist/x.js',
+    'src/keep.ts',
+    'src/node_modules_helper.ts',
+  ]);
+});
+
+test('a later exclude pattern can negate an earlier one', () => {
+  const engine = makeEngine({ exclude: ['**/generated/**', '!**/generated/keep.ts'] });
+  engine.addFile('generated/skip.ts', 'export const skip = 1;\n', META);
+  engine.addFile('generated/keep.ts', 'export const keep = 1;\n', META);
+  assert.deepEqual([...engine.files.keys()], ['generated/keep.ts']);
+  assert.equal(engine.search('skip', 5).length, 0);
+});
+
 test('binary files are skipped', () => {
   const engine = makeEngine();
   engine.addFile('blob.bin', 'abc\u0000def\u0001ghi', { ...META, languageId: 'plaintext' });

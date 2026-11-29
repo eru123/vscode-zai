@@ -9,6 +9,12 @@
  *   node scripts/check-embed.mjs                 # warm model, 50 snippets
  *   node scripts/check-embed.mjs --fresh         # delete the cache, measure the download too
  *   node scripts/check-embed.mjs --json          # machine-readable numbers
+ *   node scripts/check-embed.mjs --dtype fp32    # compare against the unquantised model
+ *
+ * Transformers.js v4 ignores the old `quantized: true` option: on the node
+ * device it defaults to fp32 (`onnx/model.onnx`, ~90 MB for MiniLM) unless
+ * `dtype` says otherwise. `q8` selects `onnx/model_quantized.onnx` (~23 MB),
+ * which is the variant this spike is meant to measure, so that is the default.
  *
  * Prints, honestly and without thresholds of its own: cold start (model load
  * plus first embed, download excluded), download time (with --fresh), embed
@@ -30,6 +36,7 @@ const BUDGET = { vsixMb: 40, coldStartMs: 3000, filesPerSecond: 50, memoryMb: 30
 function parseArgs(argv) {
   const options = {
     model: DEFAULT_MODEL,
+    dtype: 'q8',
     cache: nodePath.join(process.env.HOME ?? '.', '.cache', 'zai', 'models'),
     snippets: 50,
     batch: 32,
@@ -48,6 +55,9 @@ function parseArgs(argv) {
     switch (arg) {
       case '--model':
         options.model = value();
+        break;
+      case '--dtype':
+        options.dtype = value();
         break;
       case '--cache':
         options.cache = nodePath.resolve(value());
@@ -72,7 +82,7 @@ function parseArgs(argv) {
         break;
       case '--help':
       case '-h':
-        console.log('usage: node scripts/check-embed.mjs [--model id] [--cache dir] [--fresh] [--snippets n] [--batch n] [--json]');
+        console.log('usage: node scripts/check-embed.mjs [--model id] [--dtype q8|fp32] [--cache dir] [--fresh] [--snippets n] [--batch n] [--json]');
         process.exit(0);
       default:
         throw new Error(`unknown argument ${arg}`);
@@ -107,7 +117,22 @@ function dirSize(dir) {
 function packageInfo(name) {
   try {
     const require = createRequire(import.meta.url);
-    const manifest = require.resolve(`${name}/package.json`);
+    let manifest;
+    try {
+      manifest = require.resolve(`${name}/package.json`);
+    } catch {
+      // transformers v4 does not export "./package.json"; resolve the entry
+      // point instead and walk up to the nearest package.json.
+      let dir = nodePath.dirname(require.resolve(name));
+      while (dir && !existsSync(nodePath.join(dir, 'package.json'))) {
+        const parent = nodePath.dirname(dir);
+        if (parent === dir) {
+          return undefined;
+        }
+        dir = parent;
+      }
+      manifest = nodePath.join(dir, 'package.json');
+    }
     return {
       version: JSON.parse(readFileSync(manifest, 'utf8')).version,
       dir: nodePath.dirname(manifest),
@@ -197,7 +222,7 @@ function cosine(a, b) {
 
 async function main() {
   const options = parseArgs(process.argv.slice(2));
-  const report = { model: options.model, cacheDir: options.cache, budget: BUDGET };
+  const report = { model: options.model, dtype: options.dtype, cacheDir: options.cache, budget: BUDGET };
 
   let transformers;
   try {
@@ -241,7 +266,7 @@ async function main() {
   let downloadStart;
   let downloadEnd;
   const pipe = await transformers.pipeline('feature-extraction', options.model, {
-    quantized: true,
+    dtype: options.dtype,
     progress_callback: (event) => {
       if (event.status === 'initiate' && downloadStart === undefined) {
         downloadStart = performance.now();
@@ -327,11 +352,16 @@ async function main() {
     (packages['@huggingface/transformers']?.bytes ?? 0) + (packages['onnxruntime-node']?.bytes ?? 0)
   );
 
+  // Peak RSS across load AND the embedding rounds; a verdict that only looks
+  // at the load-time reading misses ONNX arena growth during inference.
+  const peakRssMb = Math.max(report.rssMb, report.memoryAfterEmbedding.rssMb);
+  report.peakRssMb = peakRssMb;
+
   const verdict = {
     vsix: report.runtimePackagesMb <= BUDGET.vsixMb,
     coldStart: report.coldStartMs <= BUDGET.coldStartMs,
     throughput: report.filesPerSecond >= BUDGET.filesPerSecond,
-    memory: report.rssMb <= BUDGET.memoryMb && report.heapUsedMb <= BUDGET.memoryMb,
+    memory: peakRssMb <= BUDGET.memoryMb && report.heapUsedMb <= BUDGET.memoryMb,
     sanity: report.sanity.pass,
   };
   report.verdict = verdict;
@@ -340,13 +370,13 @@ async function main() {
     console.log(JSON.stringify(report, null, 2));
   } else {
     const flag = (ok) => (ok ? 'PASS' : 'FAIL');
-    say(options, `model            ${options.model} (${dimensions} dims, quantized)`);
+    say(options, `model            ${options.model} (${dimensions} dims, ${options.dtype})`);
     say(options, `cache           ${options.cache} was ${report.cacheWasWarm ? 'warm' : 'cold'}; now ${report.modelCacheMb} MB`);
     say(options, `download        ${report.downloadMs} ms${report.cacheWasWarm ? ' (skipped: cached)' : ''}`);
     say(options, `cold start      ${report.coldStartMs} ms (load ${report.loadMs} + first embed ${report.firstEmbedMs})  budget <= ${BUDGET.coldStartMs}  [${flag(verdict.coldStart)}]`);
     say(options, `throughput      ${report.chunksPerSecond} chunks/s = ~${report.filesPerSecond} files/s at ${options.chunksPerFile} chunks/file (${report.avgChunkChars} chars/chunk, batches of ${options.batch})  budget >= ${BUDGET.filesPerSecond} files/s  [${flag(verdict.throughput)}]`);
     say(options, `query latency   ${report.queryMs} ms per search`);
-    say(options, `memory          heap ${report.heapUsedMb} MB (+${report.heapDeltaMb}), rss ${report.rssMb} MB (+${report.rssDeltaMb}); after embedding heap ${report.memoryAfterEmbedding.heapUsedMb} MB, rss ${report.memoryAfterEmbedding.rssMb} MB  budget <= ${BUDGET.memoryMb} MB  [${flag(verdict.memory)}]`);
+    say(options, `memory          heap ${report.heapUsedMb} MB (+${report.heapDeltaMb}), rss ${report.rssMb} MB (+${report.rssDeltaMb}) after load; after embedding heap ${report.memoryAfterEmbedding.heapUsedMb} MB, rss ${report.memoryAfterEmbedding.rssMb} MB; peak rss ${report.peakRssMb} MB  budget <= ${BUDGET.memoryMb} MB  [${flag(verdict.memory)}]`);
     say(options, `runtime size    @huggingface/transformers ${report.packages['@huggingface/transformers']?.mb ?? '?'} MB + onnxruntime-node ${report.packages['onnxruntime-node']?.mb ?? '?'} MB = ${report.runtimePackagesMb} MB on disk  VSIX budget <= ${BUDGET.vsixMb} MB/platform  [${flag(verdict.vsix)}]`);
     say(options, `sanity          top-3 for "ignore file patterns for excluding files from a crawl": ${top.map((item) => `${item.id} (${item.score.toFixed(3)})`).join(', ')}  [${flag(verdict.sanity)}]`);
     say(options, `rounds          ${rounds.map((round) => `${round.ms} ms / ${round.chunksPerSecond} chunks/s`).join('; ')}`);

@@ -1,12 +1,67 @@
-import * as vscode from 'vscode';
 import * as nodePath from 'node:path';
 import { secretPatternOf } from '../agent/permissions';
 import { IgnoreStack } from './gitignore';
 
+/** What the watcher needs to know about a path. */
+export interface WatcherStat {
+  mtime: number;
+  size: number;
+  isDirectory: boolean;
+}
+
+/** A recursive watcher handed back by `WatcherFs.createFileSystemWatcher`. */
+export interface WatcherHandle {
+  dispose(): void;
+}
+
+/**
+ * Everything the watcher needs from the editor, injected so the crawl also
+ * runs under plain Node (tests). Paths are absolute file-system paths; the
+ * production adapter keeps the original URIs so remote workspaces still work.
+ */
+export interface WatcherFs {
+  /** `vscode.workspace.findFiles(include, exclude)`, as fs paths. */
+  findFiles(include: string, exclude: string | undefined): Promise<string[]>;
+  /** `vscode.workspace.fs.readFile`; `undefined` when the file is unreadable. */
+  readFile(fsPath: string): Promise<Uint8Array | undefined>;
+  /** `vscode.workspace.fs.stat`; `undefined` when the path is gone. */
+  stat(fsPath: string): Promise<WatcherStat | undefined>;
+  /** Installs a recursive watcher; absent where nothing changes on disk. */
+  createFileSystemWatcher?(
+    onEvent: (kind: 'create' | 'change' | 'delete', fsPath: string) => void
+  ): WatcherHandle;
+}
+
+/**
+ * The editor settings that decide what the index sees. Values are read live
+ * before every crawl so a settings change takes effect on the next one.
+ */
+export interface EditorExcludeSettings {
+  /** `files.exclude`: glob → `true` | `false` | `{ when }`. */
+  filesExclude?: Record<string, unknown> | null;
+  /** `search.exclude`, same shape. */
+  searchExclude?: Record<string, unknown> | null;
+  /** `files.watcherExclude`, same shape. */
+  watcherExclude?: Record<string, unknown> | null;
+  /** `search.useIgnoreFiles` (default true): whether `.gitignore` is honoured. */
+  useIgnoreFiles?: boolean;
+}
+
 export interface WatcherDeps {
-  folders: readonly vscode.Uri[];
-  /** Extra `files.exclude`-style globs. */
-  exclude: string[];
+  /** Workspace folders, as absolute paths. */
+  folders: readonly string[];
+  fs: WatcherFs;
+  /** The extension's own `index.exclude` globs (`files.exclude` syntax). */
+  exclude: readonly string[];
+  /** Reads the editor's exclude settings; consulted before every crawl. */
+  editorExcludes?: () => EditorExcludeSettings | null | undefined;
+  /**
+   * Subscribes to exclude-setting changes. Each notification re-crawls with
+   * freshly read settings; the handler resolves once that crawl finished.
+   */
+  onDidChangeSettings?: (
+    handler: () => Promise<WatcherCrawlResult>
+  ) => { dispose(): void };
   maxFileSizeKb?: number;
   /** Files that are never read, on top of the ignore files. */
   secretPatterns?: readonly string[];
@@ -38,6 +93,138 @@ const BUILTIN_EXCLUDES = [
 
 const DEBOUNCE_MS = 300;
 const READ_CONCURRENCY = 32;
+/** A pathological glob must not explode into thousands of patterns. */
+const MAX_BRACE_EXPANSIONS = 64;
+
+/** Index of the `}` closing the `{` at `start`, or -1 when unbalanced. */
+function closingBrace(pattern: string, start: number): number {
+  let depth = 0;
+  for (let i = start; i < pattern.length; i++) {
+    if (pattern[i] === '{') {
+      depth++;
+    } else if (pattern[i] === '}') {
+      depth--;
+      if (depth === 0) {
+        return i;
+      }
+    }
+  }
+  return -1;
+}
+
+/** Splits `a,b,c` on commas that are not inside a nested brace group. */
+function splitAlternatives(body: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let current = '';
+  for (const ch of body) {
+    if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+    }
+    if (ch === ',' && depth === 0) {
+      parts.push(current);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  parts.push(current);
+  return parts;
+}
+
+/**
+ * Expands the `{a,b}` groups of a VS Code glob into plain patterns: a group
+ * under any directory (`**` + `/` + `{out,dist}`) yields one pattern per
+ * alternative. Nested groups expand recursively; a pattern without a balanced
+ * group comes back unchanged.
+ */
+export function expandBraces(pattern: string): string[] {
+  const start = pattern.indexOf('{');
+  if (start < 0) {
+    return [pattern];
+  }
+  const end = closingBrace(pattern, start);
+  if (end < 0) {
+    return [pattern];
+  }
+  const prefix = pattern.slice(0, start);
+  const suffix = pattern.slice(end + 1);
+  const out: string[] = [];
+  for (const alternative of splitAlternatives(pattern.slice(start + 1, end))) {
+    for (const expanded of expandBraces(`${prefix}${alternative}${suffix}`)) {
+      out.push(expanded);
+      if (out.length >= MAX_BRACE_EXPANSIONS) {
+        return out;
+      }
+    }
+  }
+  return out.length > 0 ? out : [pattern];
+}
+
+/**
+ * The union of the editor's exclude globs and the extension's own ones, in
+ * `files.exclude` syntax the `IgnoreStack` understands.
+ *
+ * Merge rules, in order:
+ *  1. `files.exclude`, then `search.exclude`, then `files.watcherExclude`, then
+ *     `extra` (`index.exclude`). Only entries whose value is truthy apply;
+ *     `false` means the user turned that default off. A `{ when }` value counts
+ *     as on (its condition cannot be evaluated here).
+ *  2. `{a,b}` groups expand into one pattern per alternative.
+ *  3. Every pattern is added twice: as written, and with `/**` appended, so a
+ *     directory pattern also excludes its contents.
+ *  4. Duplicates (after trimming) are dropped; the first occurrence wins, so
+ *     a later `!negation` in `index.exclude` still overrides the editor's globs.
+ */
+export function collectExcludePatterns(
+  settings: EditorExcludeSettings | null | undefined,
+  extra: readonly string[] = []
+): string[] {
+  const patterns: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw: string): void => {
+    const pattern = raw.trim();
+    if (!pattern) {
+      return;
+    }
+    for (const expanded of expandBraces(pattern)) {
+      // `/**` alone would exclude everything; an empty expansion is noise.
+      // A negation names files to keep, so it gets no `/**` sibling.
+      const forms =
+        expanded.endsWith('/**') || expanded === '' || expanded.startsWith('!')
+          ? [expanded]
+          : [expanded, `${expanded}/**`];
+      for (const form of forms) {
+        if (!form || form === '/**' || seen.has(form)) {
+          continue;
+        }
+        seen.add(form);
+        patterns.push(form);
+      }
+    }
+  };
+  if (settings) {
+    for (const source of [settings.filesExclude, settings.searchExclude, settings.watcherExclude]) {
+      if (!source || typeof source !== 'object') {
+        continue;
+      }
+      for (const [glob, value] of Object.entries(source)) {
+        if (!value) {
+          continue;
+        }
+        add(glob);
+      }
+    }
+  }
+  for (const pattern of extra) {
+    if (typeof pattern === 'string') {
+      add(pattern);
+    }
+  }
+  return patterns;
+}
 
 async function mapLimit<T>(
   items: readonly T[],
@@ -60,7 +247,8 @@ async function mapLimit<T>(
 
 /**
  * Crawls the workspace once, then keeps the index fresh with a file-system
- * watcher. This is the only index module that touches `vscode`.
+ * watcher. The editor is reached only through `WatcherFs`, so the crawl is
+ * unit-tested with in-memory adapters.
  */
 export class WorkspaceWatcher {
   private readonly deps: WatcherDeps;
@@ -70,8 +258,10 @@ export class WorkspaceWatcher {
   private readonly timers = new Map<string, NodeJS.Timeout>();
 
   private stack = new IgnoreStack();
-  private watcher?: vscode.FileSystemWatcher;
-  private readonly cancellation = new vscode.CancellationTokenSource();
+  /** Editor + extension excludes, recomputed before each crawl. */
+  private excludePatterns: readonly string[] = [];
+  private watcher?: WatcherHandle;
+  private settingsSubscription?: { dispose(): void };
   private disposed = false;
 
   constructor(deps: WatcherDeps) {
@@ -80,17 +270,27 @@ export class WorkspaceWatcher {
     this.secretPatterns = deps.secretPatterns ?? [];
   }
 
+  private editorSettings(): EditorExcludeSettings | null | undefined {
+    return this.deps.editorExcludes?.();
+  }
+
+  /** Re-reads the editor settings; a crawl always starts with this. */
+  private refreshExcludes(): void {
+    this.excludePatterns = collectExcludePatterns(this.editorSettings(), this.deps.exclude);
+  }
+
+  /** The `findFiles` exclude: one brace group the editor understands. */
   private excludePattern(): string | undefined {
-    const patterns = [...BUILTIN_EXCLUDES, ...this.deps.exclude].filter(
+    const patterns = [...BUILTIN_EXCLUDES, ...this.excludePatterns].filter(
       (pattern) => pattern && !/[{},]/.test(pattern)
     );
     return patterns.length ? `{${patterns.join(',')}}` : undefined;
   }
 
-  /** Resolves a URI to a path relative to the workspace folder containing it. */
-  private relativePath(uri: vscode.Uri): string | undefined {
+  /** Resolves a path relative to the workspace folder containing it. */
+  private relativePath(fsPath: string): string | undefined {
     for (const folder of this.deps.folders) {
-      const rel = nodePath.relative(folder.fsPath, uri.fsPath);
+      const rel = nodePath.relative(folder, fsPath);
       if (rel === '') {
         return '';
       }
@@ -98,64 +298,74 @@ export class WorkspaceWatcher {
         return rel.split(nodePath.sep).join('/');
       }
     }
-    return uri.fsPath.split(nodePath.sep).join('/');
+    return fsPath.split(nodePath.sep).join('/');
   }
 
-  private async readText(uri: vscode.Uri): Promise<string | undefined> {
+  private async readText(fsPath: string): Promise<string | undefined> {
     try {
-      const bytes = await vscode.workspace.fs.readFile(uri);
-      return this.decoder.decode(bytes);
+      const bytes = await this.deps.fs.readFile(fsPath);
+      return bytes === undefined ? undefined : this.decoder.decode(bytes);
     } catch {
       return undefined;
     }
   }
 
+  /** `search.useIgnoreFiles` (default true) governs `.gitignore`; `.zaiignore` always applies. */
+  private useIgnoreFiles(): boolean {
+    return this.editorSettings()?.useIgnoreFiles ?? true;
+  }
+
   private async loadIgnoreFiles(): Promise<void> {
     const stack = new IgnoreStack();
-    stack.add(this.deps.exclude, '.', 'glob');
+    // The built-ins go in the stack too, so a live change under `dist/` or
+    // `build/` is dropped exactly like the crawl would have dropped the file.
+    // They come first so a later `!` in the editor or index excludes still wins.
+    stack.add([...BUILTIN_EXCLUDES, ...this.excludePatterns], '.', 'glob');
+    const useGitignore = this.useIgnoreFiles();
     for (const folder of this.deps.folders) {
-      const gitignore = await this.readText(vscode.Uri.joinPath(folder, '.gitignore'));
-      if (gitignore) {
-        stack.add(gitignore.split(/\r?\n/), '.');
+      if (useGitignore) {
+        const gitignore = await this.readText(nodePath.join(folder, '.gitignore'));
+        if (gitignore) {
+          stack.add(gitignore.split(/\r?\n/), '.');
+        }
       }
-      const zaiignore = await this.readText(vscode.Uri.joinPath(folder, '.zaiignore'));
+      const zaiignore = await this.readText(nodePath.join(folder, '.zaiignore'));
       if (zaiignore) {
         stack.add(zaiignore.split(/\r?\n/), '.');
       }
     }
-    let nested: vscode.Uri[] = [];
-    try {
-      nested = await vscode.workspace.findFiles(
-        '**/.gitignore',
-        this.excludePattern(),
-        undefined,
-        this.cancellation.token
-      );
-    } catch {
-      nested = [];
-    }
-    for (const uri of nested) {
-      const rel = this.relativePath(uri);
-      if (!rel || rel.split('/').length > 2) {
-        continue;
+    // Nested ignore files are loaded up to depth 2, like the editor does for search.
+    const wanted = useGitignore ? ['**/.gitignore', '**/.zaiignore'] : ['**/.zaiignore'];
+    for (const pattern of wanted) {
+      let nested: string[] = [];
+      try {
+        nested = await this.deps.fs.findFiles(pattern, this.excludePattern());
+      } catch {
+        nested = [];
       }
-      const base = rel.split('/').slice(0, -1).join('/');
-      if (!base) {
-        continue;
-      }
-      const text = await this.readText(uri);
-      if (text) {
-        stack.add(text.split(/\r?\n/), base);
+      for (const fsPath of nested) {
+        const rel = this.relativePath(fsPath);
+        if (!rel || rel.split('/').length > 2) {
+          continue;
+        }
+        const base = rel.split('/').slice(0, -1).join('/');
+        if (!base) {
+          continue;
+        }
+        const text = await this.readText(fsPath);
+        if (text) {
+          stack.add(text.split(/\r?\n/), base);
+        }
       }
     }
     this.stack = stack;
   }
 
-  private async crawlOne(uri: vscode.Uri, paths: Set<string>): Promise<void> {
+  private async crawlOne(fsPath: string, paths: Set<string>): Promise<void> {
     if (this.disposed) {
       return;
     }
-    const rel = this.relativePath(uri);
+    const rel = this.relativePath(fsPath);
     if (!rel || paths.has(rel)) {
       return;
     }
@@ -165,13 +375,13 @@ export class WorkspaceWatcher {
     if (secretPatternOf(rel, this.secretPatterns) !== undefined) {
       return;
     }
-    let stat: vscode.FileStat;
+    let stat: WatcherStat | undefined;
     try {
-      stat = await vscode.workspace.fs.stat(uri);
+      stat = await this.deps.fs.stat(fsPath);
     } catch {
       return;
     }
-    if ((stat.type & vscode.FileType.Directory) !== 0) {
+    if (!stat || stat.isDirectory) {
       return;
     }
     if (stat.size > this.maxFileSizeKb * 1024) {
@@ -181,7 +391,7 @@ export class WorkspaceWatcher {
       paths.add(rel);
       return;
     }
-    const text = await this.readText(uri);
+    const text = await this.readText(fsPath);
     if (text === undefined) {
       return;
     }
@@ -189,28 +399,61 @@ export class WorkspaceWatcher {
     await this.deps.onUpsert(rel, text, { mtime: stat.mtime, size: stat.size });
   }
 
+  /** Lists every workspace file and reads the ones the caller does not hold. */
+  async crawl(): Promise<WatcherCrawlResult> {
+    this.refreshExcludes();
+    await this.loadIgnoreFiles();
+    const paths = await this.deps.fs.findFiles('**/*', this.excludePattern());
+    const seen = new Set<string>();
+    await mapLimit(paths, READ_CONCURRENCY, (fsPath) => this.crawlOne(fsPath, seen));
+    return { files: seen.size, paths: [...seen], complete: !this.disposed };
+  }
+
   /** Crawls every workspace file once and installs the change watcher. */
   async start(): Promise<WatcherCrawlResult> {
     this.disposed = false;
-    await this.loadIgnoreFiles();
-    const uris = await vscode.workspace.findFiles(
-      '**/*',
-      this.excludePattern(),
-      undefined,
-      this.cancellation.token
-    );
-    const paths = new Set<string>();
-    await mapLimit(uris, READ_CONCURRENCY, (uri) => this.crawlOne(uri, paths));
+    const result = await this.crawl();
     this.installWatcher();
-    return { files: paths.size, paths: [...paths], complete: !this.disposed };
+    this.subscribeSettings();
+    return result;
+  }
+
+  /**
+   * Re-crawls with freshly read settings and ignore files. Used when the
+   * editor's exclude settings change; the result is what a fresh `start()`
+   * would see, minus reinstalling the file-system watcher.
+   */
+  async recrawl(): Promise<WatcherCrawlResult> {
+    if (this.disposed) {
+      return { files: 0, paths: [], complete: false };
+    }
+    return this.crawl();
   }
 
   private installWatcher(): void {
     this.watcher?.dispose();
-    this.watcher = vscode.workspace.createFileSystemWatcher('**/*', false, false, false);
-    this.watcher.onDidCreate((uri) => this.schedule(uri));
-    this.watcher.onDidChange((uri) => this.schedule(uri));
-    this.watcher.onDidDelete((uri) => this.handleDelete(uri));
+    this.watcher = undefined;
+    const create = this.deps.fs.createFileSystemWatcher;
+    if (!create) {
+      return;
+    }
+    this.watcher = create.call(this.deps.fs, (kind, fsPath) => {
+      if (kind === 'delete') {
+        this.handleDelete(fsPath);
+      } else {
+        this.schedule(fsPath);
+      }
+    });
+  }
+
+  private subscribeSettings(): void {
+    this.settingsSubscription?.dispose();
+    this.settingsSubscription = undefined;
+    const subscribe = this.deps.onDidChangeSettings;
+    if (!subscribe) {
+      return;
+    }
+    this.settingsSubscription = subscribe(() => this.recrawl());
   }
 
   private isIgnoreFile(rel: string): boolean {
@@ -222,8 +465,8 @@ export class WorkspaceWatcher {
     );
   }
 
-  private schedule(uri: vscode.Uri): void {
-    const rel = this.relativePath(uri);
+  private schedule(fsPath: string): void {
+    const rel = this.relativePath(fsPath);
     if (!rel) {
       return;
     }
@@ -238,16 +481,16 @@ export class WorkspaceWatcher {
       rel,
       setTimeout(() => {
         this.timers.delete(rel);
-        void this.refresh(uri);
+        void this.refresh(fsPath);
       }, DEBOUNCE_MS)
     );
   }
 
-  private async refresh(uri: vscode.Uri): Promise<void> {
+  private async refresh(fsPath: string): Promise<void> {
     if (this.disposed) {
       return;
     }
-    const rel = this.relativePath(uri);
+    const rel = this.relativePath(fsPath);
     if (!rel) {
       return;
     }
@@ -255,28 +498,32 @@ export class WorkspaceWatcher {
       this.deps.onRemove(rel);
       return;
     }
-    let stat: vscode.FileStat;
+    let stat: WatcherStat | undefined;
     try {
-      stat = await vscode.workspace.fs.stat(uri);
+      stat = await this.deps.fs.stat(fsPath);
     } catch {
       this.deps.onRemove(rel);
       return;
     }
-    if ((stat.type & vscode.FileType.Directory) !== 0) {
+    if (!stat) {
+      this.deps.onRemove(rel);
+      return;
+    }
+    if (stat.isDirectory) {
       return;
     }
     if (stat.size > this.maxFileSizeKb * 1024) {
       return;
     }
-    const text = await this.readText(uri);
+    const text = await this.readText(fsPath);
     if (text === undefined) {
       return;
     }
     await this.deps.onUpsert(rel, text, { mtime: stat.mtime, size: stat.size });
   }
 
-  private handleDelete(uri: vscode.Uri): void {
-    const rel = this.relativePath(uri);
+  private handleDelete(fsPath: string): void {
+    const rel = this.relativePath(fsPath);
     if (!rel) {
       return;
     }
@@ -295,7 +542,8 @@ export class WorkspaceWatcher {
     this.disposed = true;
     this.watcher?.dispose();
     this.watcher = undefined;
-    this.cancellation.dispose();
+    this.settingsSubscription?.dispose();
+    this.settingsSubscription = undefined;
     for (const timer of this.timers.values()) {
       clearTimeout(timer);
     }

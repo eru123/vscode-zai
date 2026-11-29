@@ -16,7 +16,12 @@ import { fuseHits } from './hybrid';
 import { hintsFrom, type HintPaths, type RelevanceHints } from './relevance';
 import { WorkerEmbeddingProvider } from './semantic';
 import { loadIndex, saveIndex } from './store';
-import { WorkspaceWatcher } from './watcher';
+import {
+  WorkspaceWatcher,
+  collectExcludePatterns,
+  type EditorExcludeSettings,
+  type WatcherFs,
+} from './watcher';
 import { workspaceKey } from './workspaceKey';
 
 export interface CodebaseIndexSettings {
@@ -97,6 +102,80 @@ export function languageIdForPath(path: string): string {
   return LANGUAGE_BY_EXTENSION[extension] ?? 'plaintext';
 }
 
+/** Settings whose change means the index must be rebuilt with new excludes. */
+const EXCLUDE_SETTINGS = [
+  'files.exclude',
+  'search.exclude',
+  'files.watcherExclude',
+  'search.useIgnoreFiles',
+  'zaiAutocomplete.index.exclude',
+] as const;
+
+/** The editor's exclude settings, read live so every crawl sees the current ones. */
+function readEditorExcludeSettings(): EditorExcludeSettings {
+  const config = vscode.workspace.getConfiguration();
+  return {
+    filesExclude: config.get<Record<string, unknown> | null>('files.exclude'),
+    searchExclude: config.get<Record<string, unknown> | null>('search.exclude'),
+    watcherExclude: config.get<Record<string, unknown> | null>('files.watcherExclude'),
+    useIgnoreFiles: config.get<boolean>('search.useIgnoreFiles', true),
+  };
+}
+
+/**
+ * The editor's file system and search behind `WatcherFs`. URIs from
+ * `findFiles` and the file watcher are remembered so remote (non-file)
+ * workspaces are read through their own provider rather than `file://`.
+ */
+function createEditorFs(): WatcherFs {
+  const uris = new Map<string, vscode.Uri>();
+  const resolve = (fsPath: string): vscode.Uri => uris.get(fsPath) ?? vscode.Uri.file(fsPath);
+  const remember = (uri: vscode.Uri): string => {
+    uris.set(uri.fsPath, uri);
+    return uri.fsPath;
+  };
+  return {
+    async findFiles(include, exclude) {
+      return (await vscode.workspace.findFiles(include, exclude, undefined)).map(remember);
+    },
+    async readFile(fsPath) {
+      try {
+        return await vscode.workspace.fs.readFile(resolve(fsPath));
+      } catch {
+        return undefined;
+      }
+    },
+    async stat(fsPath) {
+      try {
+        const stat = await vscode.workspace.fs.stat(resolve(fsPath));
+        return {
+          mtime: stat.mtime,
+          size: stat.size,
+          isDirectory: (stat.type & vscode.FileType.Directory) !== 0,
+        };
+      } catch {
+        return undefined;
+      }
+    },
+    createFileSystemWatcher(onEvent) {
+      const watcher = vscode.workspace.createFileSystemWatcher('**/*', false, false, false);
+      const subscriptions = [
+        watcher.onDidCreate((uri) => onEvent('create', remember(uri))),
+        watcher.onDidChange((uri) => onEvent('change', remember(uri))),
+        watcher.onDidDelete((uri) => onEvent('delete', remember(uri))),
+      ];
+      return {
+        dispose: () => {
+          for (const subscription of subscriptions) {
+            subscription.dispose();
+          }
+          watcher.dispose();
+        },
+      };
+    },
+  };
+}
+
 /**
  * Wires the watcher, engine and store together. The snapshot is loaded before
  * the crawl so searches work immediately; the crawl then reconciles mtimes.
@@ -114,6 +193,7 @@ export class CodebaseIndex implements CodebaseSearch {
   private hints?: RelevanceHints;
   private current: IndexStatus = { state: 'idle', files: 0, chunks: 0, semantic: false };
   private saveTimer?: NodeJS.Timeout;
+  private settingsSubscription?: vscode.Disposable;
   private disposed = false;
 
   // Semantic layer; undefined until the worker reports ready.
@@ -131,12 +211,35 @@ export class CodebaseIndex implements CodebaseSearch {
     this.settings = deps.settings;
     this.semanticDeps = deps.semantic;
     this.engine = new IndexEngine(this.engineOptions());
+    // The editor's excludes live outside `settings`; a change to them means
+    // the engine's ignore stack and the crawl are both stale.
+    this.settingsSubscription = vscode.workspace.onDidChangeConfiguration((event) => {
+      // Before `start()` there is nothing to rebuild; `start()` reads the settings itself.
+      if (this.disposed || this.folders.length === 0) {
+        return;
+      }
+      if (!EXCLUDE_SETTINGS.some((key) => event.affectsConfiguration(key))) {
+        return;
+      }
+      void this.rebuild().catch((error) =>
+        this.semanticDeps?.log?.(
+          `index rebuild after a settings change failed: ${
+            error instanceof Error ? error.message : String(error)
+          }`
+        )
+      );
+    });
+  }
+
+  /** `index.exclude` merged with whatever the editor excludes (`files.exclude`, `search.exclude`, ...). */
+  private mergedExcludes(): string[] {
+    return collectExcludePatterns(readEditorExcludeSettings(), this.settings.exclude);
   }
 
   private engineOptions(): EngineOptions {
     return {
       maxFiles: this.settings.maxFiles,
-      exclude: this.settings.exclude,
+      exclude: this.mergedExcludes(),
       secretPatterns: this.settings.secretPatterns,
       workspaceKey: this.key,
     };
@@ -223,8 +326,10 @@ export class CodebaseIndex implements CodebaseSearch {
     const engine = this.engine;
     this.watcher?.dispose();
     const watcher = new WorkspaceWatcher({
-      folders: this.folders,
+      folders: this.folders.map((folder) => folder.fsPath),
+      fs: createEditorFs(),
       exclude: this.settings.exclude,
+      editorExcludes: readEditorExcludeSettings,
       maxFileSizeKb: this.settings.maxFileSizeKb,
       secretPatterns: this.settings.secretPatterns,
       isFresh: (path, stat) => {
@@ -399,6 +504,8 @@ export class CodebaseIndex implements CodebaseSearch {
     }
     this.watcher?.dispose();
     this.watcher = undefined;
+    this.settingsSubscription?.dispose();
+    this.settingsSubscription = undefined;
     this.listeners.clear();
     this.semanticDirty.clear();
     const semantic = this.semantic;

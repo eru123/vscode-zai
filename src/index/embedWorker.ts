@@ -54,7 +54,8 @@ interface TransformesModule {
     task: 'feature-extraction',
     model: string,
     options: {
-      quantized: true;
+      /** transformers.js v4 dropped `quantized`; `q8` selects the int8 model file. */
+      dtype: 'q8';
       progress_callback?: (event: Record<string, unknown>) => void;
     }
   ): Promise<Extractor>;
@@ -117,7 +118,7 @@ async function initialize(model: string, cacheDir: string): Promise<void> {
   env.allowLocalModels = true;
   env.allowRemoteModels = true;
   const pipeline = await module.pipeline('feature-extraction', model, {
-    quantized: true,
+    dtype: 'q8',
     progress_callback: forwardProgress,
   });
   post({ type: 'progress', stage: 'load' });
