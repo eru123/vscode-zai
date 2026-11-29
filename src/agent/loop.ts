@@ -12,8 +12,8 @@ import type { ToolCallRecord, Usage } from '../chat/types';
 import type { CancellationToken } from 'vscode';
 import { truncateMiddle } from './budget';
 import { parseToolArgs } from './tools';
-import type { ToolContext, ToolKind } from './tools';
-import type { TurnDeps, TurnEvent, TurnOutcome } from './turn';
+import type { AppliedEdit, EditJournal, ToolContext, ToolKind } from './tools';
+import type { AppliedEditSummary, TurnDeps, TurnEvent, TurnOutcome } from './turn';
 
 /** What the chat shows of a tool result; the model may see more. */
 const UI_RESULT_CHARS = 2000;
@@ -25,6 +25,56 @@ class Cancelled extends Error {
   constructor() {
     super('cancelled');
     this.name = 'Cancelled';
+  }
+}
+
+/** Every file one tool call changed, reverted together: the way the tool applied them. */
+interface EditGroup {
+  edits: AppliedEditSummary[];
+  undo(): Promise<void>;
+}
+
+/**
+ * The edits of one turn, grouped by the undo they share. A tool that applies
+ * several files in one call records one edit per file with the same group undo;
+ * the journal keeps them together so `undoAll` reverts that call exactly once,
+ * in the order the calls happened.
+ */
+class TurnJournal implements EditJournal {
+  /** Groups in the order their first edit was recorded. */
+  private readonly groups: EditGroup[] = [];
+  private readonly groupByUndo = new Map<AppliedEdit['undo'], EditGroup>();
+  /** Every edit in recording order, so a tool run can report the ones it added. */
+  private readonly recorded: AppliedEditSummary[] = [];
+
+  get count(): number {
+    return this.recorded.length;
+  }
+
+  record(edit: AppliedEdit): void {
+    const { path, added, removed, created } = edit;
+    const summary: AppliedEditSummary = { path, added, removed, created };
+    this.recorded.push(summary);
+    const group = this.groupByUndo.get(edit.undo);
+    if (group) {
+      group.edits.push(summary);
+      return;
+    }
+    const fresh: EditGroup = { edits: [summary], undo: edit.undo };
+    this.groups.push(fresh);
+    this.groupByUndo.set(edit.undo, fresh);
+  }
+
+  /** The edits recorded since `mark`, in order. */
+  since(mark: number): AppliedEditSummary[] {
+    return this.recorded.slice(mark);
+  }
+
+  /** Reverts the calls newest first, each group undo once, so overlapping edits unwind. */
+  async undoAll(): Promise<void> {
+    for (const group of [...this.groups].reverse()) {
+      await group.undo();
+    }
   }
 }
 
@@ -40,7 +90,7 @@ function allowedKinds(deps: TurnDeps): ToolKind[] {
 }
 
 /** Everything a tool may touch, built once per turn. */
-function buildContext(deps: TurnDeps): ToolContext {
+function buildContext(deps: TurnDeps, journal: EditJournal): ToolContext {
   return {
     workspaceFolders: deps.workspaceFolders,
     trusted: deps.trusted,
@@ -50,7 +100,11 @@ function buildContext(deps: TurnDeps): ToolContext {
     log: (message) => deps.log(message),
     ui: deps.ui,
     index: deps.index,
+    subagents: deps.subagents,
+    skills: deps.skills,
+    sessions: deps.sessions,
     glm: { baseUrl: deps.settings.baseUrl, apiKey: deps.apiKey },
+    journal,
   };
 }
 
@@ -138,7 +192,8 @@ export async function runTurn(
 ): Promise<TurnOutcome> {
   const registry = deps.registry.allow(allowedKinds(deps));
   const definitions = registry.definitions();
-  const context = buildContext(deps);
+  const journal = new TurnJournal();
+  const context = buildContext(deps, journal);
   const history: ChatMessage[] = [...messages];
   const steps: AssistantStep[] = [];
   const toolCalls: ToolCallRecord[] = [];
@@ -153,6 +208,8 @@ export async function runTurn(
     usage: { ...usage },
     cancelled,
     error,
+    // Only a turn that changed something gets an undo; the chat hides the button otherwise.
+    ...(journal.count > 0 ? { undoEdits: () => journal.undoAll() } : {}),
   });
 
   const finish = (
@@ -176,6 +233,18 @@ export async function runTurn(
     });
   };
 
+  /**
+   * Tells the chat which files the tool call just changed. Runs after the tool
+   * settled, whether it answered or threw: an edit that landed is undoable
+   * even when the tool then failed.
+   */
+  const reportEdits = (mark: number): void => {
+    if (journal.count === mark) {
+      return;
+    }
+    emit({ type: 'edits', messageId: deps.messageId, edits: journal.since(mark) });
+  };
+
   const runCall = async (stepIndex: number, record: ToolCallRecord, call: ChatToolCall): Promise<void> => {
     const tool = registry.get(call.name);
     if (!tool) {
@@ -194,6 +263,7 @@ export async function runTurn(
       finish(stepIndex, record, 'error', `${INVALID_ARGS}: ${parsed.error}`);
       return;
     }
+    const mark = journal.count;
     try {
       // Started inside the promise so a tool that throws before its first await
       // still lands in this catch instead of escaping the loop.
@@ -214,6 +284,8 @@ export async function runTurn(
       // A tool that throws with details (a failed edit, a refused command) keeps them for the chat.
       const details = (err as { details?: Record<string, unknown> }).details;
       finish(stepIndex, record, 'error', messageOf(err), details);
+    } finally {
+      reportEdits(mark);
     }
   };
 

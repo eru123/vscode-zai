@@ -11,6 +11,8 @@ export const attachmentRefSchema = z.object({
   range: z.object({ start: positionSchema, end: positionSchema }).optional(),
   /** The content as it was when attached, so later turns see the same thing. */
   content: z.string().optional(),
+  /** For images: the data URL to show as a thumbnail once `content` holds the description. */
+  preview: z.string().optional(),
 });
 export type AttachmentRef = z.infer<typeof attachmentRefSchema>;
 

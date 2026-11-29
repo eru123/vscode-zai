@@ -104,7 +104,7 @@ export function readAssistantSettings(): AssistantSettings {
       maxFileSizeKb: get('index.maxFileSizeKb', 1024),
       exclude: get('index.exclude', []),
       secretPatterns: get('index.secretPatterns', [...DEFAULT_SECRET_PATTERNS]),
-      embeddings: get('index.embeddings', true),
+      embeddings: get('index.embeddings', false),
       embeddingModel: get('index.embeddingModel', 'Xenova/all-MiniLM-L6-v2'),
     },
     webSearch: get('web.searchEnabled', true),

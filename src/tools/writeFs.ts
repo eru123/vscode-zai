@@ -50,6 +50,19 @@ function defaultResolvePath(path: string, ctx: ToolContext): string {
 
 type Preflight = { ok: true; target: string } | { ok: false; result: ToolResult };
 
+/**
+ * Hands the files a call changed to the turn's journal, each with the call's
+ * group undo: the loop reverts that call once, however many files it touched.
+ */
+function recordApplied(ctx: ToolContext, result: ApplyResult): void {
+  if (!ctx.journal) {
+    return;
+  }
+  for (const { path, added, removed, created } of result.applied) {
+    ctx.journal.record({ path, added, removed, created, undo: result.undo });
+  }
+}
+
 /** Trust, workspace bounds, and secrets: every write passes through here. */
 function preflight(rawPath: string, ctx: ToolContext, resolvePath: WriteDeps['resolvePath']): Preflight {
   if (!ctx.trusted) {
@@ -111,6 +124,7 @@ export function createWriteTools(deps: Partial<WriteDeps> = {}): Tool[] {
       const target = check.target;
       try {
         const result = await apply([{ path: target, content: args.content }]);
+        recordApplied(ctx, result);
         const [edit] = result.applied;
         const lines = countLines(args.content);
         const content = edit.created
@@ -171,6 +185,7 @@ export function createWriteTools(deps: Partial<WriteDeps> = {}): Tool[] {
           throw err;
         }
         const result = await apply([{ path: target, content: next }]);
+        recordApplied(ctx, result);
         const [applied] = result.applied;
         const details: Record<string, unknown> = {
           ...detailsFor(result.applied),

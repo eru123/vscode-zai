@@ -94,6 +94,11 @@ export class ChatPanel implements vscode.WebviewViewProvider {
     }
   }
 
+  /** Whether any chat surface is on screen, for deciding if a notice is worth popping up. */
+  isVisible(): boolean {
+    return Boolean(this.view?.visible) || this.editorPanels.some((panel) => panel.active);
+  }
+
   private postTo(webview: vscode.Webview | undefined, message: HostMessage): void {
     if (!webview) {
       return;

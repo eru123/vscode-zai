@@ -22,6 +22,8 @@ export type AssistantStep = z.infer<typeof assistantStepSchema>;
 export const userMessageSchema = z.object({
   id: z.string(),
   role: z.literal('user'),
+  /** Who wrote it: the user, a sub-agent reporting back, or the harness itself. */
+  origin: z.enum(['user', 'subagent', 'system']).optional(),
   text: z.string(),
   attachments: z.array(attachmentRefSchema),
   createdAt: z.number(),

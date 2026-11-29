@@ -4,7 +4,11 @@ import * as vscode from 'vscode';
 import { runTurn } from '../agent/loop';
 import type { Budget } from '../agent/budget';
 import type { TurnDeps, TurnEvent, TurnSettings } from '../agent/turn';
-import type { CodebaseSearchHit, ToolPolicy, ToolRegistry, ToolUi } from '../agent/tools';
+import type { CodebaseSearchHit, SessionSearch, SkillSource, ToolPolicy, ToolRegistry, ToolUi } from '../agent/tools';
+import type { AgentCatalog, AgentDefinition, HarnessDeps, HarnessEvent, HarnessRuntime, HookRunner, SubagentReport } from '../harness/contract';
+import { skillsPromptSection } from '../harness/skills';
+import { SubagentManager, subagentMessages, childDeps, type SubagentRun } from '../harness/subagent';
+import { isImageAttachment, type ImageDescription, type ImageInput } from '../harness/vision';
 import type { AssistantSettings } from '../core/config';
 import { requestCompletion, type CancelToken, type ChatMessage } from '../core/glmClient';
 import type { Log } from '../core/log';
@@ -23,8 +27,9 @@ import {
   resolveAttachments,
   selectionAttachment,
 } from './contextRefs';
-import type { ChatState, HostMessage, UiMessage } from './protocol';
+import type { ChatState, HostMessage, Offer, SubagentEvent, UiMessage } from './protocol';
 import { buildSystemPrompt, type EditorContext } from './prompt';
+import { parseFileRefs } from './refs';
 import {
   newSession,
   summarize,
@@ -58,6 +63,32 @@ export interface ChatServiceDeps {
   storageUri: vscode.Uri;
   quota?: { read(fresh: boolean): Promise<QuotaInfo | null> };
   index?: ChatIndexAdapter;
+  /** The harness around the loop: hooks, sub-agents, skills, past sessions, vision. */
+  harness?: ChatHarnessDeps;
+  /** The background observer, for the watch switch and its offers. */
+  observer?: ChatObserverAdapter;
+}
+
+export interface ChatHarnessDeps {
+  runtime: HarnessRuntime;
+  hooks: HookRunner;
+  catalog: AgentCatalog;
+  skills?: SkillSource;
+  sessions?: SessionSearch;
+  describeImages?: (
+    images: ImageInput[],
+    context: string,
+    deps: { baseUrl: string; apiKey: string }
+  ) => Promise<ImageDescription[]>;
+}
+
+export interface ChatObserverAdapter {
+  isEnabled(): boolean;
+  watching(): number;
+  offersList(): Offer[];
+  setEnabled(enabled: boolean): void;
+  dismiss(id: string): void;
+  dismissAll(): void;
 }
 
 export type ChatPanelLike = { post(message: HostMessage): void };
@@ -94,6 +125,35 @@ export class TurnToken implements CancelToken {
 }
 
 const KEEP_RECENT_TURNS = 4;
+
+/** A token that never cancels, for hooks that run outside a turn. */
+const NEVER_CANCELLED: CancelToken = {
+  isCancellationRequested: false,
+  onCancellationRequested: () => ({ dispose() {} }),
+};
+
+/** The sub-agents a turn can dispatch, for the system prompt. */
+function agentsPromptSection(agents: readonly AgentDefinition[]): string {
+  return [
+    '## Sub-agents',
+    'Hand self-contained work to a sub-agent with the dispatch_agent tool. A sub-agent starts with a fresh context, so its prompt must carry everything it needs. With wait=false your reply ends and the chat resumes with its report when it finishes, which suits long tasks.',
+    ...agents.map((agent) => `- ${agent.name}: ${agent.description}`),
+  ].join('\n');
+}
+
+/** Keeps only the lines a `#file:start-end` reference asked for. */
+function clipToRange(ref: AttachmentRef): AttachmentRef {
+  if (!ref.range || ref.content === undefined) {
+    return ref;
+  }
+  const lines = ref.content.split('\n');
+  const start = Math.max(0, ref.range.start.line);
+  const end = Math.min(lines.length - 1, ref.range.end.line);
+  if (start > end || start >= lines.length) {
+    return { ...ref, content: '' };
+  }
+  return { ...ref, content: lines.slice(start, end + 1).join('\n') };
+}
 const MAX_TITLE_CHARS = 40;
 const MAX_TITLE_INPUT_CHARS = 2_000;
 const COMPACT_KEEP_TURNS = 1;
@@ -178,6 +238,8 @@ export class ChatService {
   private readonly compactionSummaries = new Map<string, string>();
   private readonly questionWaiters = new Map<string, (answer: string | undefined) => void>();
   private readonly confirmWaiters = new Map<string, (ok: boolean) => void>();
+  /** How to revert each reply's edits, by assistant message id; dropped once used or when the session changes. */
+  private readonly undoByMessage = new Map<string, () => Promise<void>>();
   private plan: PlanItem[] = [];
   private quota: QuotaInfo | null = null;
   private apiKeySet = false;
@@ -186,6 +248,12 @@ export class ChatService {
   private facts: WorkspaceFacts | undefined;
   private factsKey: string | undefined;
   private hints: string[] = [];
+  /** Sub-agents of the running turn; background children may outlive it. */
+  private turnSubagents: SubagentManager | undefined;
+  private readonly backgroundAgents = new Set<string>();
+  private readonly pendingReports: SubagentReport[] = [];
+  /** Context a SessionStart hook asked to add to every turn. */
+  private sessionStartContext: string | undefined;
 
   constructor(private readonly deps: ChatServiceDeps) {
     const settings = deps.settings();
@@ -242,6 +310,9 @@ export class ChatService {
       case 'confirmReply':
         this.resolveConfirm(message.id, message.ok);
         break;
+      case 'undoTurn':
+        void this.undoTurn(message.messageId);
+        break;
       case 'openFile':
         void this.openFile(message.path, message.line);
         break;
@@ -254,17 +325,90 @@ export class ChatService {
       case 'rebuildIndex':
         void this.rebuildIndex();
         break;
+      case 'offerAct':
+        void this.actOnOffer(message.id, message.action);
+        break;
+      case 'setWatch':
+        this.deps.observer?.setEnabled(message.enabled);
+        break;
     }
+  }
+
+  /** Apply an offer as a new Agent turn, or put it away. */
+  private async actOnOffer(id: string | undefined, action: 'apply' | 'dismiss' | 'dismissAll'): Promise<void> {
+    const observer = this.deps.observer;
+    if (!observer) {
+      return;
+    }
+    if (action === 'dismissAll') {
+      observer.dismissAll();
+      this.postState();
+      return;
+    }
+    const offer = id ? observer.offersList().find((candidate) => candidate.id === id) : undefined;
+    if (!offer) {
+      return;
+    }
+    if (action === 'dismiss') {
+      observer.dismiss(offer.id);
+      this.postState();
+      return;
+    }
+    observer.dismiss(offer.id);
+    await this.setMode('agent');
+    const attachments: AttachmentRef[] = offer.path
+      ? [
+          {
+            kind: 'file',
+            label: `${offer.path}${offer.line ? `:${offer.line}` : ''}`,
+            path: offer.path,
+            range: offer.line
+              ? {
+                  start: { line: offer.line - 1, character: 0 },
+                  end: { line: offer.line - 1, character: 0 },
+                }
+              : undefined,
+          },
+        ]
+      : [];
+    const suggestion = offer.suggestion ? `\n\nSuggested change:\n\`\`\`\n${offer.suggestion}\n\`\`\`` : '';
+    await this.send(
+      `Apply this suggestion from the background reviewer.\n\n**${offer.title}**\n${offer.detail}${suggestion}\n\nMake the smallest correct change and verify it.`,
+      attachments
+    );
   }
 
   /** Ensures a session exists, posts the state, and starts the lazy pieces. */
   async open(): Promise<void> {
     await this.ensureLoaded();
     await this.refreshApiKeyFlag();
+    if (this.sessionStartContext === undefined) {
+      await this.fireHook('SessionStart', this.session);
+    }
     this.postState();
     void this.refreshQuota();
     void this.loadCustomCommands();
     this.refreshHints();
+  }
+
+  /** The SessionStart hook runs once per open; its context rides along on every turn. */
+  private async fireHook(event: 'SessionStart' | 'PreCompact', session: Session): Promise<void> {
+    const hooks = this.deps.harness?.hooks;
+    if (!hooks) {
+      return;
+    }
+    try {
+      const decision = await hooks.run(
+        event,
+        { event, sessionId: session.id, cwd: this.workspaceFolders()[0] ?? '' },
+        NEVER_CANCELLED
+      );
+      if (event === 'SessionStart') {
+        this.sessionStartContext = decision.context;
+      }
+    } catch (err) {
+      this.logError(`${event} hook failed`, err);
+    }
   }
 
   postState(): void {
@@ -281,10 +425,20 @@ export class ChatService {
       customCommands: this.customPrompts.map((prompt) => prompt.name),
       busy: this.busy,
     };
+    const observer = this.deps.observer;
+    if (observer) {
+      state.watch = observer.isEnabled();
+      state.watching = observer.watching();
+      state.offers = observer.offersList();
+    }
     this.post({ type: 'state', state });
   }
 
-  async send(text: string, attachments: readonly AttachmentRef[] = []): Promise<void> {
+  async send(
+    text: string,
+    attachments: readonly AttachmentRef[] = [],
+    origin: 'user' | 'subagent' | 'system' = 'user'
+  ): Promise<void> {
     const trimmed = text.trim();
     if (!trimmed) {
       return;
@@ -292,11 +446,13 @@ export class ChatService {
     if (trimmed.startsWith('/') && (await this.handleSlash(trimmed))) {
       return;
     }
-    await this.runUserTurn(trimmed, attachments);
+    await this.runUserTurn(trimmed, attachments, origin);
   }
 
   stop(): void {
     this.token?.cancel();
+    this.turnSubagents?.cancelAll();
+    this.backgroundAgents.clear();
   }
 
   async newSession(): Promise<void> {
@@ -304,6 +460,7 @@ export class ChatService {
     await this.ensureLoaded();
     const settings = this.settings();
     this.session = newSession(this.session.mode, this.modeDefaultModel(this.session.mode, settings));
+    this.undoByMessage.clear();
     this.postState();
   }
 
@@ -314,6 +471,8 @@ export class ChatService {
       return;
     }
     this.stop();
+    // The other session's replies are no longer on screen, and their cards go with them.
+    this.undoByMessage.clear();
     const known = this.sessions.find((session) => session.id === id);
     if (known) {
       this.session = known;
@@ -343,6 +502,7 @@ export class ChatService {
       this.stop();
       const settings = this.settings();
       this.session = newSession(this.session.mode, this.modeDefaultModel(this.session.mode, settings));
+      this.undoByMessage.clear();
     }
     this.postState();
   }
@@ -486,6 +646,7 @@ export class ChatService {
 
   dispose(): void {
     this.stop();
+    this.turnSubagents?.cancelAll();
     for (const id of [...this.questionWaiters.keys()]) {
       this.resolveQuestion(id, undefined);
     }
@@ -640,7 +801,7 @@ export class ChatService {
     const summary = this.compactionSummaries.get(session.id);
     const history = messagesForTurn(session, summary, KEEP_RECENT_TURNS);
     const facts = await this.workspaceFacts(settings);
-    const system = buildSystemPrompt({
+    let system = buildSystemPrompt({
       facts,
       editor: this.editorContext(),
       diagnosticsSummary: diagnosticsAttachment()?.content,
@@ -649,10 +810,27 @@ export class ChatService {
       date: new Date().toISOString().slice(0, 10),
       os: process.platform,
     });
+    const harness = this.deps.harness;
+    if (harness) {
+      if (harness.skills) {
+        system += `\n\n${skillsPromptSection(harness.skills.list(), harness.skills.loaded())}`;
+      }
+      const agents = harness.catalog.list();
+      if (agents.length > 0) {
+        system += `\n\n${agentsPromptSection(agents)}`;
+      }
+    }
+    if (this.sessionStartContext) {
+      system += `\n\n## Session context\n${this.sessionStartContext}`;
+    }
     return [{ role: 'system', content: system }, ...history];
   }
 
-  private async runUserTurn(text: string, attachments: readonly AttachmentRef[]): Promise<void> {
+  private async runUserTurn(
+    text: string,
+    attachments: readonly AttachmentRef[],
+    origin: 'user' | 'subagent' | 'system' = 'user'
+  ): Promise<void> {
     if (this.busy) {
       return;
     }
@@ -678,11 +856,16 @@ export class ChatService {
         return;
       }
 
-      const resolved = await this.resolveAttachments(attachments, settings);
+      // `#src/app.ts:12-40` tokens become file attachments; images become descriptions the model can read.
+      const parsed = origin === 'user' ? parseFileRefs(text) : undefined;
+      const refs = [...attachments, ...(parsed?.refs.map((entry) => entry.ref) ?? [])];
+      const described = await this.describeImagesIfNeeded(refs, parsed?.text ?? text, settings, apiKey);
+      const resolved = await this.resolveAttachments(described, settings);
       const user: UserMessage = {
         id: randomUUID(),
         role: 'user',
-        text,
+        origin,
+        text: parsed?.text ?? text,
         attachments: resolved,
         createdAt: Date.now(),
       };
@@ -693,7 +876,12 @@ export class ChatService {
 
       await this.maybeCompact(session, settings, token);
       const messages = await this.buildMessages(session, settings);
-      const outcome = await runTurn(messages, this.turnDeps(session, settings, apiKey, token, messageId));
+      const outcome = this.deps.harness
+        ? await this.runHarnessTurn(messages, session, settings, apiKey, token, messageId)
+        : await runTurn(messages, this.turnDeps(session, settings, apiKey, token, messageId));
+      if (outcome.undoEdits) {
+        this.undoByMessage.set(messageId, outcome.undoEdits);
+      }
 
       this.recordAssistant(session, messageId, outcome.steps, outcome.usage, outcome.error, outcome.cancelled);
       await this.persist(session);
@@ -717,6 +905,7 @@ export class ChatService {
       }
       this.busy = false;
       this.postState();
+      void this.drainPendingReports();
     }
   }
 
@@ -797,6 +986,178 @@ export class ChatService {
     };
   }
 
+  /** The turn on the harness: hooks around it and its tools, sub-agents it may hand work to. */
+  private async runHarnessTurn(
+    messages: ChatMessage[],
+    session: Session,
+    settings: AssistantSettings,
+    apiKey: string,
+    token: TurnToken,
+    messageId: string
+  ) {
+    const harness = this.deps.harness;
+    if (!harness) {
+      throw new Error('harness not configured');
+    }
+    const loopDeps = this.turnDeps(session, settings, apiKey, token, messageId);
+    const base: HarnessDeps = {
+      messageId,
+      sessionId: session.id,
+      cwd: this.workspaceFolders()[0] ?? '',
+      settings: loopDeps.settings,
+      registry: loopDeps.registry,
+      policy: loopDeps.policy,
+      budget: loopDeps.budget,
+      apiKey,
+      token,
+      workspaceFolders: loopDeps.workspaceFolders,
+      trusted: loopDeps.trusted,
+      index: loopDeps.index,
+      ui: loopDeps.ui,
+      log: (message) => this.deps.log.write(message),
+      hooks: harness.hooks,
+      onEvent: (event) => this.onHarnessEvent(event),
+      skills: harness.skills,
+      sessions: harness.sessions,
+    };
+    // Children run on the same hook-aware runtime, with the agent's own tools, model and budget.
+    const runChild: SubagentRun = (args) =>
+      harness.runtime.run(
+        subagentMessages(args.agent, args.prompt, args.history),
+        childDeps(base, args.agent, args)
+      );
+    const manager = new SubagentManager({
+      catalog: harness.catalog,
+      runChild,
+      hooks: harness.hooks,
+      onEvent: (event) => this.onHarnessEvent(event),
+      log: (message) => this.deps.log.write(message),
+      sessionId: session.id,
+      cwd: base.cwd,
+      token,
+    });
+    base.subagents = manager;
+    this.turnSubagents = manager;
+    manager.onReport((report) => void this.onSubagentReport(report));
+    return harness.runtime.run(messages, base);
+  }
+
+  /** Harness events: turn events as before, plus hooks and sub-agents as their own messages. */
+  private onHarnessEvent(event: HarnessEvent): void {
+    switch (event.type) {
+      case 'hook':
+        this.post({ type: 'hookEvent', event: event.event, status: event.status, detail: event.detail });
+        return;
+      case 'subagentStart':
+        if (!event.wait) {
+          this.backgroundAgents.add(event.agentId);
+        }
+        this.post({
+          type: 'subagentStart',
+          agentId: event.agentId,
+          name: event.name,
+          prompt: event.prompt,
+          wait: event.wait,
+        });
+        return;
+      case 'subagentEnd':
+        this.post({
+          type: 'subagentEnd',
+          agentId: event.agentId,
+          name: event.name,
+          report: event.report,
+          cancelled: event.cancelled,
+          error: event.error,
+        });
+        return;
+      case 'subagentProgress': {
+        const inner = event.event;
+        if (
+          inner.type === 'assistantStart' ||
+          inner.type === 'textDelta' ||
+          inner.type === 'reasoningDelta' ||
+          inner.type === 'toolStart' ||
+          inner.type === 'toolEnd'
+        ) {
+          const mapped: SubagentEvent = { ...inner } as SubagentEvent;
+          this.post({ type: 'subagentProgress', agentId: event.agentId, name: event.name, event: mapped });
+        } else if (inner.type === 'notice') {
+          this.post({ type: 'notice', message: `[${event.name}] ${inner.message}`, level: inner.level });
+        } else if (inner.type === 'error') {
+          this.post({ type: 'notice', message: `[${event.name}] ${inner.message}`, level: 'error' });
+        }
+        return;
+      }
+      default:
+        this.onTurnEvent(event);
+    }
+  }
+
+  /** A background sub-agent finished: the chat resumes with its report as the next user-side message. */
+  private async onSubagentReport(report: SubagentReport): Promise<void> {
+    if (!this.backgroundAgents.delete(report.agentId)) {
+      return;
+    }
+    if (this.busy) {
+      this.pendingReports.push(report);
+      return;
+    }
+    if (report.cancelled || !report.report.trim()) {
+      this.post({
+        type: 'notice',
+        message: report.cancelled
+          ? `Sub-agent "${report.name}" was cancelled.`
+          : `Sub-agent "${report.name}" finished without a report.`,
+        level: 'info',
+      });
+      return;
+    }
+    await this.send(`[Sub-agent "${report.name}" finished]\n\n${report.report}`, [], 'subagent');
+  }
+
+  private async drainPendingReports(): Promise<void> {
+    while (this.pendingReports.length > 0 && !this.busy) {
+      const next = this.pendingReports.shift();
+      if (next) {
+        await this.onSubagentReport(next);
+      }
+    }
+  }
+
+  /** Images become text the (text-only) chat model can read; the picture stays for the UI. */
+  private async describeImagesIfNeeded(
+    refs: readonly AttachmentRef[],
+    context: string,
+    settings: AssistantSettings,
+    apiKey: string
+  ): Promise<AttachmentRef[]> {
+    const describe = this.deps.harness?.describeImages;
+    const images = refs.filter((ref) => isImageAttachment(ref));
+    if (!describe || images.length === 0) {
+      return [...refs];
+    }
+    const inputs: ImageInput[] = images.map((ref) => ({ name: ref.label, dataUrl: ref.content ?? '' }));
+    let descriptions: ImageDescription[] = [];
+    try {
+      descriptions = await describe(inputs, context, { baseUrl: settings.baseUrl, apiKey });
+    } catch (err) {
+      this.logError('image description failed', err);
+    }
+    let index = 0;
+    return refs.map((ref) => {
+      if (!isImageAttachment(ref)) {
+        return ref;
+      }
+      const description = descriptions[index++];
+      const text = description
+        ? description.error
+          ? `[image ${ref.label}: could not be described: ${description.error}]`
+          : description.description
+        : `[image ${ref.label}: could not be described]`;
+      return { ...ref, preview: ref.content, content: text };
+    });
+  }
+
   private toolUi(): ToolUi {
     return {
       ask: (question, options) => this.ask(question, options),
@@ -837,7 +1198,45 @@ export class ChatService {
   private resolveConfirm(id: string, ok: boolean): void {
     const waiter = this.confirmWaiters.get(id);
     this.confirmWaiters.delete(id);
+    this.post({ type: 'confirmResolved', id });
     waiter?.(ok);
+  }
+
+  /**
+   * Reverts every edit of one reply as the chat asks, then tells the webview so
+   * the card under the reply goes away. The undo is claimed before it runs, so
+   * a second request cannot replay it; every path answers with a notice.
+   */
+  private async undoTurn(messageId: string): Promise<void> {
+    if (this.busy) {
+      this.post({
+        type: 'notice',
+        message: 'Wait for the reply to finish before undoing its changes.',
+        level: 'warning',
+      });
+      return;
+    }
+    const undo = this.undoByMessage.get(messageId);
+    this.undoByMessage.delete(messageId);
+    if (!undo) {
+      this.post({ type: 'changesUndone', messageId });
+      this.post({ type: 'notice', message: 'Nothing to undo for that reply.', level: 'warning' });
+      return;
+    }
+    try {
+      await undo();
+    } catch (err) {
+      this.logError('could not undo the reply', err);
+      this.post({ type: 'changesUndone', messageId });
+      this.post({
+        type: 'notice',
+        message: `Could not revert the changes: ${err instanceof Error ? err.message : String(err)}`,
+        level: 'error',
+      });
+      return;
+    }
+    this.post({ type: 'changesUndone', messageId });
+    this.post({ type: 'notice', message: 'Reverted the changes of that reply.', level: 'info' });
   }
 
   private onTurnEvent(event: TurnEvent): void {
@@ -867,6 +1266,9 @@ export class ChatService {
         break;
       case 'usage':
         this.post({ type: 'usage', messageId: event.messageId, usage: event.usage });
+        break;
+      case 'edits':
+        this.post({ type: 'changes', messageId: event.messageId, edits: event.edits });
         break;
       case 'notice':
         this.post({ type: 'notice', message: event.message, level: event.level });
@@ -913,7 +1315,7 @@ export class ChatService {
       out.push(ref);
     }
     if (files.length > 0) {
-      out.push(...(await resolveAttachments(files, this.attachmentDeps(settings))));
+      out.push(...(await resolveAttachments(files, this.attachmentDeps(settings))).map(clipToRange));
     }
     return out;
   }
@@ -939,6 +1341,7 @@ export class ChatService {
     if (older.length === 0) {
       return;
     }
+    await this.fireHook('PreCompact', session);
     const previous = this.compactionSummaries.get(session.id);
     const summary = await this.summarizeMessages(older, previous, settings, token);
     if (summary) {

@@ -41,6 +41,45 @@ export interface ToolUi {
   notify(message: string, level?: 'info' | 'warning' | 'error'): void;
 }
 
+/** One change a tool made to the workspace, with the way back. */
+export interface AppliedEdit {
+  path: string;
+  added: number;
+  removed: number;
+  created: boolean;
+  undo(): Promise<void>;
+}
+
+/** Collects the edits of one turn so the chat can offer to undo them together. */
+export interface EditJournal {
+  record(edit: AppliedEdit): void;
+}
+
+/** Lets a tool hand work to a sub-agent; present when the harness runs the turn. */
+export interface SubagentDispatcher {
+  dispatch(request: {
+    agent: string;
+    prompt: string;
+    wait: boolean;
+  }): Promise<{ agentId: string; name: string; report?: string; started: boolean }>;
+  listAgents(): { name: string; description: string }[];
+}
+
+/** Skills the model can load on demand, when the harness provides them. */
+export interface SkillSource {
+  list(): { name: string; description: string }[];
+  load(name: string): Promise<{ name: string; body: string } | undefined>;
+  loaded(): string[];
+}
+
+/** Search over the user's other chat sessions, clipped to what fits. */
+export interface SessionSearch {
+  search(
+    query: string,
+    limit: number
+  ): Promise<{ id: string; title: string; excerpt: string }[]>;
+}
+
 /** What a tool may touch while it runs. */
 export interface ToolContext {
   /** Absolute paths of the workspace folders. */
@@ -55,6 +94,12 @@ export interface ToolContext {
   index?: CodebaseSearch;
   /** The GLM endpoint and key, for the tools that call Z.AI's own services. */
   glm?: { baseUrl: string; apiKey: string };
+  /** Where a tool records the edits it applied, so the turn can be undone as a whole. */
+  journal?: EditJournal;
+  /** Sub-agents, skills and past sessions, when the harness provides them. */
+  subagents?: SubagentDispatcher;
+  skills?: SkillSource;
+  sessions?: SessionSearch;
 }
 
 export interface ToolResult {

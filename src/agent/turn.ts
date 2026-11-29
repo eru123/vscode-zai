@@ -1,8 +1,20 @@
 import type { CancelToken } from '../core/glmClient';
 import type { Budget } from './budget';
-import type { CodebaseSearch, ToolPolicy, ToolRegistry, ToolUi } from './tools';
+import type {
+  AppliedEdit,
+  CodebaseSearch,
+  SessionSearch,
+  SkillSource,
+  SubagentDispatcher,
+  ToolPolicy,
+  ToolRegistry,
+  ToolUi,
+} from './tools';
 import type { AssistantStep, ChatMode } from '../chat/session';
 import type { ToolCallRecord, Usage } from '../chat/types';
+
+/** An edit without its undo handle, for the UI. */
+export type AppliedEditSummary = Omit<AppliedEdit, 'undo'>;
 
 /** What the chat shows while a turn runs. */
 export type TurnEvent =
@@ -19,6 +31,7 @@ export type TurnEvent =
       isError: boolean;
       details?: Record<string, unknown>;
     }
+  | { type: 'edits'; messageId: string; edits: AppliedEditSummary[] }
   | { type: 'usage'; messageId: string; usage: Usage }
   | { type: 'assistantEnd'; messageId: string; stepIndex: number; finishReason?: string }
   | { type: 'notice'; message: string; level: 'info' | 'warning' | 'error' }
@@ -49,6 +62,10 @@ export interface TurnDeps {
   trusted: boolean;
   /** Present when the codebase index is on. */
   index?: CodebaseSearch;
+  /** The harness's extras, when it runs the turn. */
+  subagents?: SubagentDispatcher;
+  skills?: SkillSource;
+  sessions?: SessionSearch;
   ui: ToolUi;
   log(message: string): void;
   onEvent(event: TurnEvent): void;
@@ -65,6 +82,8 @@ export interface TurnOutcome {
   usage: Usage;
   cancelled: boolean;
   error?: string;
+  /** Undoes every edit the turn applied, when any tool recorded one. */
+  undoEdits?: () => Promise<void>;
 }
 
 /**
