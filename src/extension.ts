@@ -1,27 +1,42 @@
 import * as nodePath from 'node:path';
+import * as nodeFs from 'node:fs/promises';
+import * as nodeOs from 'node:os';
 import * as vscode from 'vscode';
 import { Tool, ToolRegistry } from './agent/tools';
 import { ChatPanel } from './chat/chatPanel';
-import { ChatService } from './chat/service';
+import { ChatService, type ChatObserverAdapter } from './chat/service';
 import { GlmInlineCompletionProvider, ProviderState } from './completion/completionProvider';
 import { readAssistantSettings, readSettings, SECTION } from './core/config';
-import { GlmError, requestCompletion } from './core/glmClient';
+import { GlmError, requestCompletion, type CancelToken } from './core/glmClient';
 import { Log } from './core/log';
 import { ApiKeyStore } from './core/secrets';
 import { SessionStore, workspaceStorageKey } from './core/sessionStore';
 import { StatusBar } from './core/statusBar';
 import { startAddTests, startEditSelection, startExplainSelection, startFixDiagnostic, type ChatLaunch } from './edit/inlineEdit';
+import { builtinAgents, loadAgentFolder, mergeCatalogs, StaticAgentCatalog } from './harness/agents';
+import type { AgentCatalog, HookRunner } from './harness/contract';
+import { loadHookConfigFile, mergeHookConfigs, parseHookConfig, type HookConfig } from './harness/hookConfig';
+import { CommandHookRunner } from './harness/hooks';
+import { LoopHarnessRuntime } from './harness/runtime';
+import { SkillRegistry, type SkillFolder } from './harness/skills';
+import { describeImages } from './harness/vision';
 import { CodebaseIndex } from './index/index';
 import { registerCodeActions, problemsAt } from './integrate/codeActions';
 import { QuotaReader } from './integrate/quota';
 import { QUOTA_REFRESH_COMMAND, QuotaBar } from './integrate/quotaBar';
 import { registerTerminalCommands } from './integrate/terminal';
+import { splitUnifiedDiff } from './observe/diff';
+import { CodeObserver, type ObserverEvent } from './observe/observer';
+import { attachCodeObserver, vscodeObserveSettings } from './observe/vscode';
 import { buildCommitMessages, cleanCommitMessage } from './scm/commitMessage';
 import { collectChanges, getGitApi, pickRepository } from './scm/gitScm';
+import { createAgentTool } from './tools/agent';
 import { createCodebaseTool } from './tools/codebase';
 import { createReadTools } from './tools/index';
 import { createChangeTools } from './tools/interact';
 import { McpManager } from './tools/mcp';
+import { createRecallTool, createSessionSearch } from './tools/recall';
+import { createSkillTool } from './tools/skill';
 
 const MCP_PREFIX = 'mcp_';
 
@@ -45,7 +60,7 @@ function folderUris(): vscode.Uri[] {
   return vscode.workspace.workspaceFolders?.map((folder) => folder.uri) ?? [];
 }
 
-export function activate(context: vscode.ExtensionContext): void {
+export async function activate(context: vscode.ExtensionContext): Promise<void> {
   const log = new Log('ZAI');
   const statusBar = new StatusBar();
   const keys = new ApiKeyStore(context.secrets, log);
@@ -78,6 +93,65 @@ export function activate(context: vscode.ExtensionContext): void {
     provider
   );
 
+  // --- harness: hooks, sub-agents, skills, recall, vision ---
+
+  const folderPaths = folderUris().map((uri) => uri.fsPath);
+  const readFile = (path: string) => nodeFs.readFile(path, 'utf8');
+
+  // Hooks come from .zai/hooks.json in every folder and from the `hooks` setting.
+  // The runner is rebuilt in place, so the service always talks to the current one.
+  const noHooks: HookRunner = { run: async () => ({ block: false }) };
+  let currentHooks: HookRunner = noHooks;
+  const hooks: HookRunner = { run: (event, input, token) => currentHooks.run(event, input, token) };
+  const reloadHooks = async (): Promise<void> => {
+    const configs: HookConfig[] = [];
+    for (const folder of folderPaths) {
+      const loaded = await loadHookConfigFile(nodePath.join(folder, '.zai', 'hooks.json'), readFile);
+      if (loaded) {
+        configs.push(loaded.config);
+        for (const error of loaded.errors) {
+          log.write(`hooks.json: ${error}`);
+        }
+      }
+    }
+    const fromSettings = parseHookConfig(
+      vscode.workspace.getConfiguration(SECTION).get<unknown>('hooks')
+    );
+    for (const error of fromSettings.errors) {
+      log.write(`hooks setting: ${error}`);
+    }
+    currentHooks = new CommandHookRunner({
+      configs: [mergeHookConfigs(...configs, fromSettings.config)],
+      workspaceFolders: folderPaths,
+      sessionId: '',
+      onStatus: (event, status, detail) =>
+        chatPanel.post({ type: 'hookEvent', event, status, detail }),
+    });
+  };
+  void reloadHooks();
+  const hooksWatcher = vscode.workspace.createFileSystemWatcher('**/.zai/hooks.json');
+  hooksWatcher.onDidChange(() => void reloadHooks());
+  hooksWatcher.onDidCreate(() => void reloadHooks());
+  hooksWatcher.onDidDelete(() => void reloadHooks());
+
+  // Sub-agents: the project's .zai/agents/*.md first, then the built-ins.
+  const projectAgents = mergeCatalogs(
+    ...(await Promise.all(folderPaths.map((folder) => loadAgentFolder(folder, readFile))))
+  );
+  const catalog: AgentCatalog = mergeCatalogs(projectAgents, new StaticAgentCatalog(builtinAgents()));
+
+  // Skills: the project's .zai/skills and the user's ~/.agents/skills, read-only.
+  const skillFolders: SkillFolder[] = folderPaths.map((folder) => ({
+    label: 'project',
+    dir: nodePath.join(folder, '.zai', 'skills'),
+  }));
+  skillFolders.push({ label: 'user', dir: nodePath.join(nodeOs.homedir(), '.agents', 'skills') });
+  const skills = await SkillRegistry.discover(skillFolders, {
+    readFile,
+    listDir: (dir) => nodeFs.readdir(dir),
+  });
+  log.write(`skills: ${skills.list().length} available`);
+
   // --- tools ---
   // Read tools, the codebase index tool, and the change tools (edits, commands,
   // commits, plan, questions). MCP servers add theirs when they connect.
@@ -90,6 +164,10 @@ export function activate(context: vscode.ExtensionContext): void {
   for (const tool of createChangeTools()) {
     registry.register(failOnDetailsError(tool));
   }
+  // The harness's tools: sub-agents, skills, and recall over past sessions.
+  registry.register(createAgentTool({ listAgents: () => catalog.list() }));
+  registry.register(failOnDetailsError(createSkillTool()));
+  registry.register(failOnDetailsError(createRecallTool()));
 
   // --- codebase index ---
   // The semantic ranker needs an optional local model runtime that is not
@@ -145,7 +223,17 @@ export function activate(context: vscode.ExtensionContext): void {
       workspaceStorageKey(folderUris().map((uri) => uri.fsPath))
     )
   );
-  const chat = new ChatService({
+  let observer: CodeObserver | undefined;
+  let watchingCount = 0;
+  const observerAdapter: ChatObserverAdapter | undefined = {
+    isEnabled: () => observer?.isEnabled() ?? false,
+    watching: () => watchingCount,
+    offersList: () => observer?.offersList() ?? [],
+    setEnabled: (enabled) => observer?.setEnabled(enabled),
+    dismiss: (id) => observer?.dismiss(id),
+    dismissAll: () => observer?.dismissAll(),
+  };
+  const chat: ChatService = new ChatService({
     settings: readAssistantSettings,
     apiKey: keys,
     log,
@@ -161,11 +249,149 @@ export function activate(context: vscode.ExtensionContext): void {
           setHints: (hints) => index.setHints({ open: [...hints] }),
         }
       : undefined,
+    harness: {
+      runtime: new LoopHarnessRuntime(),
+      hooks,
+      catalog,
+      skills,
+      sessions: createSessionSearch(() => store.load(), {
+        excludeId: () => chat.current.id,
+      }),
+      describeImages: (images, prompt, deps) => describeImages(images, prompt, deps),
+    },
+    observer: observerAdapter,
   });
 
   const chatPanel = new ChatPanel(context.extensionUri, log);
   chat.attach(chatPanel);
   chatPanel.setHandler((message) => chat.handle(message));
+
+  // --- background observer ---
+  // Watches edits, saves and diagnostics, asks the fast model whether there is
+  // something worth offering, and surfaces it as an offer (and, rarely, a toast).
+
+  const errorsFor = (path: string): { line: number; message: string; source?: string }[] =>
+    vscode.languages
+      .getDiagnostics(vscode.Uri.file(path))
+      .filter((diagnostic) => diagnostic.severity === vscode.DiagnosticSeverity.Error)
+      .slice(0, 20)
+      .map((diagnostic) => ({
+        line: diagnostic.range.start.line + 1,
+        message: diagnostic.message,
+        source: diagnostic.source,
+      }));
+  const gitDiffSection = async (path: string): Promise<string | undefined> => {
+    const git = await getGitApi();
+    const repo = git ? pickRepository(git) : undefined;
+    if (!repo) {
+      return undefined;
+    }
+    const full = await repo.diff(false);
+    if (!full.trim()) {
+      return undefined;
+    }
+    const relative = nodePath.relative(repo.rootUri.fsPath, path).split(nodePath.sep).join('/');
+    const section = splitUnifiedDiff(full).find(
+      (candidate) => candidate.path === relative || candidate.path === nodePath.basename(relative)
+    );
+    return section?.text;
+  };
+  const workingTreeDiff = async () => {
+    const git = await getGitApi();
+    const repo = git ? pickRepository(git) : undefined;
+    if (!repo) {
+      return undefined;
+    }
+    const diff = await repo.diff(false);
+    return diff.trim() ? { repo: repo.rootUri.fsPath, diff } : undefined;
+  };
+  const observeSettings = () => vscodeObserveSettings();
+  observer = new CodeObserver({
+    settings: observeSettings,
+    complete: async (messages, model, token) => {
+      const key = await keys.get();
+      if (!key) {
+        throw new Error('no API key');
+      }
+      const current = readAssistantSettings();
+      const { text } = await requestCompletion(
+        {
+          baseUrl: current.baseUrl,
+          model,
+          messages,
+          maxTokens: 400,
+          temperature: 0.2,
+          disableThinking: true,
+          timeoutMs: 30_000,
+        },
+        key,
+        token as CancelToken
+      );
+      return text;
+    },
+    diagnosticsFor: (path) => errorsFor(path).map((error) => `${path}:${error.line}: ${error.message}`),
+    gitDiffFor: gitDiffSection,
+    workingTreeDiff,
+    quota: async () => {
+      const quota = await quotaReader.read(false);
+      return {
+        maxPercentage: quota.windows.length
+          ? Math.max(...quota.windows.map((window) => window.percentage ?? 0))
+          : undefined,
+      };
+    },
+    onEvent: (event) => onObserverEvent(event),
+    log: (message) => log.write(`observe: ${message}`),
+  });
+  const onObserverEvent = (event: ObserverEvent): void => {
+    switch (event.type) {
+      case 'offer': {
+        chatPanel.post({ type: 'offer', offer: event.offer });
+        chat.postState();
+        const current = observeSettings();
+        if (
+          current.notify &&
+          event.offer.confidence >= current.popupConfidence &&
+          !chatPanel.isVisible()
+        ) {
+          void vscode.window
+            .showInformationMessage(`ZAI: ${event.offer.title}`, 'Review', 'Dismiss')
+            .then((choice) => {
+              if (choice === 'Review') {
+                void vscode.commands.executeCommand(`${ChatPanel.viewType}.focus`);
+              } else if (choice === 'Dismiss') {
+                observer?.dismiss(event.offer.id);
+              }
+            });
+        }
+        return;
+      }
+      case 'offerRemoved':
+        chatPanel.post({ type: 'offerRemoved', id: event.id });
+        return;
+      case 'offersReset':
+        chatPanel.post({ type: 'offersReset', offers: event.offers });
+        chat.postState();
+        return;
+      case 'status':
+        watchingCount = event.watching;
+        chatPanel.post({ type: 'watchStatus', enabled: event.enabled, watching: event.watching });
+        chat.postState();
+        return;
+      case 'reviewed':
+        log.write(`observe: reviewed ${event.path}${event.offered ? ' (offered)' : ''}`);
+        return;
+    }
+  };
+  attachCodeObserver(observer, context, {
+    onDidSaveTextDocument: (callback) => vscode.workspace.onDidSaveTextDocument(callback),
+    onDidChangeTextDocument: (callback) => vscode.workspace.onDidChangeTextDocument(callback),
+    onDidChangeDiagnostics: (callback) =>
+      vscode.languages.onDidChangeDiagnostics((event) => callback(event.uris.map((uri) => uri.fsPath))),
+    diagnosticsFor: errorsFor,
+    workingTreeDiff,
+    gitDiffFor: gitDiffSection,
+  });
 
   let indexStarted = false;
   const startBackgroundWork = () => {
@@ -292,6 +518,28 @@ export function activate(context: vscode.ExtensionContext): void {
   const refreshQuota = vscode.commands.registerCommand(QUOTA_REFRESH_COMMAND, () =>
     Promise.all([quotaBar.refresh(), chat.refreshQuota()]).then(() => undefined)
   );
+
+  const toggleWatch = vscode.commands.registerCommand('zai.observe.toggle', () => {
+    observer?.setEnabled(!observer.isEnabled());
+  });
+
+  const reviewNow = vscode.commands.registerCommand('zai.observe.reviewNow', async () => {
+    if (!observer) {
+      return;
+    }
+    const editor = vscode.window.activeTextEditor;
+    if (editor) {
+      await observer.reviewDocument(editor.document.uri.fsPath, editor.document.languageId);
+    }
+    await observer.sweep();
+    vscode.window.showInformationMessage(
+      'ZAI: reviewed your changes. Suggestions appear in the chat.'
+    );
+  });
+
+  const clearOffers = vscode.commands.registerCommand('zai.observe.clear', () => {
+    observer?.dismissAll();
+  });
 
   const exportChat = vscode.commands.registerCommand('zai.session.export', async () => {
     const path = await chat.exportSession(chat.current.id);
@@ -453,6 +701,9 @@ export function activate(context: vscode.ExtensionContext): void {
       if (e.affectsConfiguration('zaiAutocomplete.mcp.servers')) {
         void connectMcp();
       }
+      if (e.affectsConfiguration('zaiAutocomplete.hooks')) {
+        void reloadHooks();
+      }
       if (e.affectsConfiguration('zaiAutocomplete.baseUrl')) {
         void quotaBar.refresh();
       }
@@ -481,6 +732,9 @@ export function activate(context: vscode.ExtensionContext): void {
     fixDiagnostic,
     rebuildIndex,
     refreshQuota,
+    toggleWatch,
+    reviewNow,
+    clearOffers,
     exportChat,
     setApiKey,
     clearApiKey,
@@ -494,6 +748,7 @@ export function activate(context: vscode.ExtensionContext): void {
     folderWatcher,
     { dispose: () => clearInterval(quotaTimer) },
     { dispose: () => mcp?.dispose() },
+    hooksWatcher,
     chat,
     quotaBar,
     statusBar,

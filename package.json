@@ -130,6 +130,21 @@
         "command": "zai.session.export",
         "title": "Export Chat to Markdown",
         "category": "ZAI"
+      },
+      {
+        "command": "zai.observe.toggle",
+        "title": "Toggle Background Reviewer",
+        "category": "ZAI"
+      },
+      {
+        "command": "zai.observe.reviewNow",
+        "title": "Review My Changes Now",
+        "category": "ZAI"
+      },
+      {
+        "command": "zai.observe.clear",
+        "title": "Clear Suggestions",
+        "category": "ZAI"
       }
     ],
     "viewsContainers": {
@@ -410,8 +425,8 @@
         },
         "zaiAutocomplete.index.embeddings": {
           "type": "boolean",
-          "default": true,
-          "description": "Add a local embedding model to the index for semantic search. The model downloads on first use."
+          "default": false,
+          "description": "Experimental: fuse a local embedding ranker into codebase_search. Needs the optional model runtime installed (see README); measured at a few files per second and over 1 GB of memory on an older CPU, so it stays off by default."
         },
         "zaiAutocomplete.index.embeddingModel": {
           "type": "string",
@@ -427,6 +442,66 @@
           "type": "object",
           "default": {},
           "description": "MCP servers to expose as tools, keyed by name: { command, args, env } for stdio or { url, headers } for HTTP."
+        },
+        "zaiAutocomplete.hooks": {
+          "type": "object",
+          "default": {},
+          "markdownDescription": "Hooks that run commands at harness points, in the same shape as `.zai/hooks.json`: `{ \"hooks\": { \"PreToolUse\": [ { \"matcher\": \"edit_file\", \"hooks\": [ { \"type\": \"command\", \"command\": \"npm run lint\", \"timeout\": 30 } ] } ] } }`. Events: SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, Stop, SubagentStop, PreCompact, Notification. Exit code 2 blocks; JSON stdout can decide (`decision`, `reason`, `continue`, `updatedInput`)."
+        },
+        "zaiAutocomplete.observe.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Background reviewer: watch your edits and offer bugs, improvements and likely next steps."
+        },
+        "zaiAutocomplete.observe.onSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Review a file shortly after you save it."
+        },
+        "zaiAutocomplete.observe.idleSeconds": {
+          "type": "integer",
+          "default": 45,
+          "minimum": 5,
+          "maximum": 3600,
+          "description": "Review a file once you have stopped editing it for this long."
+        },
+        "zaiAutocomplete.observe.idleSweepMinutes": {
+          "type": "integer",
+          "default": 10,
+          "minimum": 1,
+          "maximum": 120,
+          "description": "While idle with uncommitted changes, review the whole working-tree diff this often."
+        },
+        "zaiAutocomplete.observe.minConfidence": {
+          "type": "number",
+          "default": 0.6,
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Offers below this confidence are dropped."
+        },
+        "zaiAutocomplete.observe.popupConfidence": {
+          "type": "number",
+          "default": 0.8,
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Offers at or above this confidence also pop up as a notification when the chat is hidden."
+        },
+        "zaiAutocomplete.observe.maxPerHour": {
+          "type": "integer",
+          "default": 6,
+          "minimum": 1,
+          "maximum": 60,
+          "description": "Most offers per hour."
+        },
+        "zaiAutocomplete.observe.notify": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a notification for strong offers when the chat is not on screen."
+        },
+        "zaiAutocomplete.observe.model": {
+          "type": "string",
+          "default": "",
+          "description": "Model for the background reviewer. Empty uses models.fast."
         }
       }
     },
@@ -476,6 +551,7 @@
     "watch:webview": "vite build --config ui/vite.config.ts --watch",
     "test": "npm run compile && node --test out/test/*.test.js",
     "test:ui": "vitest run --config ui/vitest.config.ts",
+    "test:e2e": "npm run build && npm run compile && node e2e/runTests.mjs",
     "package": "vsce package",
     "vscode:prepublish": "npm run build:ext:release && npm run build:worker && npm run build:webview"
   },
@@ -496,6 +572,7 @@
     "@types/vscode": "1.95.0",
     "@types/vscode-webview": "^1.57.0",
     "@vitejs/plugin-react": "^5.0.0",
+    "@vscode/test-electron": "^3.1.0",
     "@vscode/vsce": "^3.1.0",
     "esbuild": "^0.25.0",
     "jsdom": "^26.0.0",

@@ -11,3 +11,4 @@ package-lock.json
 **/*.map
 docs/**
 scripts/**
+e2e/**
