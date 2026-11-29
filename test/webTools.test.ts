@@ -3,9 +3,12 @@ import assert from 'node:assert/strict';
 import type { ToolContext } from '../src/agent/tools';
 import {
   WEB_READ_ENDPOINT,
+  WEB_READ_TOOL,
   WEB_SEARCH_ENDPOINT,
+  WEB_SEARCH_TOOL,
   createWebReadTool,
   createWebSearchTool,
+  extractToolText,
   type CallMcp,
 } from '../src/tools/web';
 
@@ -50,12 +53,14 @@ test('web_search calls the search MCP server with the query', async () => {
   assert.deepEqual(calls, [
     {
       endpoint: WEB_SEARCH_ENDPOINT,
-      tool: 'webSearchPrime',
+      tool: 'web_search_prime',
       args: { search_query: 'glm coding plan' },
       apiKey: 'k1',
     },
   ]);
   assert.equal(calls[0].endpoint, 'https://api.z.ai/api/mcp/web_search_prime/mcp');
+  // The name the live server lists, not the one the docs page uses.
+  assert.equal(WEB_SEARCH_TOOL, 'web_search_prime');
 });
 
 test('web_read calls the reader MCP server with the url', async () => {
@@ -74,6 +79,7 @@ test('web_read calls the reader MCP server with the url', async () => {
     },
   ]);
   assert.equal(calls[0].endpoint, 'https://api.z.ai/api/mcp/web_reader/mcp');
+  assert.equal(WEB_READ_TOOL, 'webReader');
 });
 
 test('without a GLM key the web tools are an error result', async () => {
@@ -93,4 +99,35 @@ test('a long page is capped for the model', async () => {
   assert.equal((result.content ?? '').length <= 21_000, true);
   assert.equal(result.details?.truncated, true);
   assert.match(result.content ?? '', /characters truncated/);
+});
+
+test('a tool result\'s text blocks are joined, and a result without text is shown whole', () => {
+  assert.equal(
+    extractToolText({ content: [{ type: 'text', text: 'a' }, { type: 'text', text: 'b' }] }),
+    'a\nb'
+  );
+  // A result with no text at all is shown whole, so the model sees what came back.
+  assert.equal(extractToolText({}), '{}');
+  assert.equal(extractToolText({ content: [] }), JSON.stringify({ content: [] }, null, 2));
+  // Blocks that are not text (an image, a resource) carry nothing readable.
+  assert.equal(
+    extractToolText({ content: [{ type: 'image', text: 'not text' }] }),
+    JSON.stringify({ content: [{ type: 'image', text: 'not text' }] }, null, 2)
+  );
+  assert.equal(
+    extractToolText({ content: [{ type: 'resource', resource: { uri: 'u', text: 't' } }] }),
+    JSON.stringify({ content: [{ type: 'resource', resource: { uri: 'u', text: 't' } }] }, null, 2)
+  );
+});
+
+test('a result the server flagged with isError is a failure carrying its own words', () => {
+  // The live search server answers a refused key this way, with HTTP 200.
+  assert.throws(
+    () => extractToolText({ isError: true, content: [{ type: 'text', text: 'MCP error -401: Api key not found' }] }),
+    /MCP error -401: Api key not found/
+  );
+  // An error with no text still fails, rather than reading as an empty answer.
+  assert.throws(() => extractToolText({ isError: true, content: [] }), /reported an error/);
+  // A successful result is never mistaken for one.
+  assert.equal(extractToolText({ isError: false, content: [{ type: 'text', text: 'ok' }] }), 'ok');
 });

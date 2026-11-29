@@ -5,7 +5,11 @@ import type { Tool } from '../agent/tools';
 
 /** Z.AI's Coding Plan MCP servers, reached over streamable HTTP. */
 export const WEB_SEARCH_ENDPOINT = 'https://api.z.ai/api/mcp/web_search_prime/mcp';
-export const WEB_SEARCH_TOOL = 'webSearchPrime';
+/**
+ * The search tool's name as the server itself lists it. The docs page calls it
+ * `webSearchPrime`, but that name is refused with "Tool not found" (-32603).
+ */
+export const WEB_SEARCH_TOOL = 'web_search_prime';
 export const WEB_READ_ENDPOINT = 'https://api.z.ai/api/mcp/web_reader/mcp';
 export const WEB_READ_TOOL = 'webReader';
 
@@ -28,9 +32,7 @@ export interface WebToolDeps {
 // the extension builds without the SDK's module resolution.
 interface McpClient {
   connect(transport: { close(): Promise<void> }): Promise<void>;
-  callTool(params: { name: string; arguments: Record<string, unknown> }): Promise<{
-    content?: { type?: string; text?: string }[];
-  }>;
+  callTool(params: { name: string; arguments: Record<string, unknown> }): Promise<McpToolResult>;
   close(): Promise<void>;
 }
 
@@ -56,9 +58,10 @@ function mcpModules(): McpModules {
 
 /**
  * Z.AI's gateway answers the transport's optional opening GET with a JSON body
- * and HTTP 200 instead of the 405 the spec suggests, which the SDK cannot parse
- * as an event stream. Answering that GET with 405 makes the transport skip the
- * step and go straight to the POST that carries the call.
+ * and HTTP 200 (or, as seen live, 400 with a stack trace) instead of the 405 the
+ * spec suggests, which the SDK cannot parse as an event stream. Answering that
+ * GET with 405 makes the transport skip the step and go straight to the POST
+ * that carries the call.
  *
  * The same gateway reports failures (bad key, no plan) as HTTP 200 with a JSON
  * body that is not a JSON-RPC message; those are turned back into HTTP errors
@@ -82,12 +85,35 @@ const mcpFetch: typeof fetch = async (input, init) => {
   return response;
 };
 
-/** The text blocks of a tool result, or the whole result when it carried no text. */
-function textOf(result: { content?: { type?: string; text?: string }[] }): string {
+/** What a `tools/call` answers: text blocks, and the server's verdict on the call. */
+export interface McpToolResult {
+  content?: McpContentBlock[];
+  isError?: boolean;
+}
+
+/** One block of a tool result; only text blocks carry words the model can read. */
+export interface McpContentBlock {
+  type?: string;
+  text?: string;
+  [key: string]: unknown;
+}
+
+/**
+ * The text blocks of a tool result, or the whole result when it carried no text.
+ *
+ * A result the server flagged with `isError` is a failure, not an answer: Z.AI
+ * reports a refused key this way, with HTTP 200 and the message in a text block.
+ * A JSON-RPC `error` (a wrong tool name is -32603 "Tool not found") never gets
+ * here: the SDK throws it, and the caller wraps that message.
+ */
+export function extractToolText(result: McpToolResult): string {
   const text = (result.content ?? [])
     .filter((block) => block.type === 'text' && typeof block.text === 'string')
     .map((block) => block.text as string)
     .join('\n');
+  if (result.isError) {
+    throw new Error(text || 'the MCP server reported an error without a message');
+  }
   return text || JSON.stringify(result, null, 2);
 }
 
@@ -100,7 +126,7 @@ const defaultCallMcp: CallMcp = async (endpoint, tool, args, apiKey) => {
   });
   try {
     await client.connect(transport);
-    return textOf(await client.callTool({ name: tool, arguments: args }));
+    return extractToolText(await client.callTool({ name: tool, arguments: args }));
   } finally {
     // One connection per call: the Coding Plan servers are stateless for these tools.
     await client.close().catch(() => undefined);

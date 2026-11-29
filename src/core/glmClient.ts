@@ -95,6 +95,27 @@ function headers(apiKey: string): Record<string, string> {
   };
 }
 
+/**
+ * Messages as the protocol wants them. Tool calls are held flat in memory
+ * (name and arguments beside the id) but must go out nested, with the type
+ * named; Z.AI answers a flat echo with "Tool type cannot be empty".
+ */
+export function toWireMessages(messages: readonly ChatMessage[]): Record<string, unknown>[] {
+  return messages.map((message) => {
+    if (message.role === 'assistant' && message.tool_calls && message.tool_calls.length > 0) {
+      return {
+        ...message,
+        tool_calls: message.tool_calls.map((call) => ({
+          id: call.id,
+          type: 'function',
+          function: { name: call.name, arguments: call.arguments },
+        })),
+      };
+    }
+    return { ...message };
+  });
+}
+
 /** The error an HTTP failure turned into, read from the body when it is JSON. */
 async function httpError(res: Response): Promise<GlmError> {
   const raw = await res.text();
@@ -145,7 +166,7 @@ export async function requestCompletion(
 
   const body: Record<string, unknown> = {
     model: opts.model,
-    messages: opts.messages,
+    messages: toWireMessages(opts.messages),
     max_tokens: opts.maxTokens,
     temperature: opts.temperature,
     stream: false,
@@ -227,7 +248,7 @@ export async function streamChat(
 
   const body: Record<string, unknown> = {
     model: opts.model,
-    messages: opts.messages,
+    messages: toWireMessages(opts.messages),
     max_tokens: opts.maxTokens,
     temperature: opts.temperature,
     stream: true,
