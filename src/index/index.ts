@@ -49,7 +49,7 @@ export interface CodebaseIndexDeps {
   semantic?: SemanticDeps;
 }
 
-const SAVE_DEBOUNCE_MS = 2000;
+const SAVE_DEBOUNCE_MS = 10_000;
 /** Semantic batches wait for the crawl to settle a little before embedding. */
 const SEMANTIC_FLUSH_MS = 500;
 const SEMANTIC_RETRY_MS = 5000;
@@ -135,8 +135,8 @@ function createEditorFs(): WatcherFs {
     return uri.fsPath;
   };
   return {
-    async findFiles(include, exclude) {
-      return (await vscode.workspace.findFiles(include, exclude, undefined)).map(remember);
+    async findFiles(include, exclude, maxResults) {
+      return (await vscode.workspace.findFiles(include, exclude, maxResults)).map(remember);
     },
     async readFile(fsPath) {
       try {
@@ -191,6 +191,8 @@ export class CodebaseIndex implements CodebaseSearch {
   private folders: readonly vscode.Uri[] = [];
   private key = '';
   private lastProgressAt = 0;
+  /** The crawl in flight, so starts and rebuilds never overlap. */
+  private crawling: Promise<void> | undefined;
   private hints?: RelevanceHints;
   private current: IndexStatus = { state: 'idle', files: 0, chunks: 0, semantic: false };
   private saveTimer?: NodeJS.Timeout;
@@ -248,6 +250,11 @@ export class CodebaseIndex implements CodebaseSearch {
 
   /** Loads the persisted snapshot, then crawls to catch up. */
   async start(folders: readonly vscode.Uri[]): Promise<void> {
+    // A second start while one runs just waits for it.
+    if (this.crawling) {
+      await this.crawling;
+      return;
+    }
     this.folders = folders;
     this.key = workspaceKey(folders.map((folder) => folder.fsPath));
     this.engine = new IndexEngine(this.engineOptions());
@@ -334,6 +341,16 @@ export class CodebaseIndex implements CodebaseSearch {
   }
 
   private async crawl(): Promise<void> {
+    if (this.crawling) {
+      return this.crawling;
+    }
+    this.crawling = this.crawlNow().finally(() => {
+      this.crawling = undefined;
+    });
+    return this.crawling;
+  }
+
+  private async crawlNow(): Promise<void> {
     const engine = this.engine;
     this.watcher?.dispose();
     const watcher = new WorkspaceWatcher({
@@ -342,6 +359,7 @@ export class CodebaseIndex implements CodebaseSearch {
       exclude: this.settings.exclude,
       editorExcludes: readEditorExcludeSettings,
       maxFileSizeKb: this.settings.maxFileSizeKb,
+      maxList: this.settings.maxFiles * 2,
       secretPatterns: this.settings.secretPatterns,
       isFresh: (path, stat) => {
         const entry = engine.files.get(path);
@@ -449,6 +467,11 @@ export class CodebaseIndex implements CodebaseSearch {
     };
   }
 
+  /** Workspace-relative paths the index holds, for the workspace map in the system prompt. */
+  filePaths(): string[] {
+    return [...this.engine.files.keys()];
+  }
+
   status(): IndexStatus {
     return { ...this.current, semantic: this.semantic?.ready ?? false };
   }
@@ -462,6 +485,9 @@ export class CodebaseIndex implements CodebaseSearch {
 
   /** Drops the in-memory index and crawls again; vectors stay valid by hash. */
   async rebuild(): Promise<void> {
+    if (this.crawling) {
+      await this.crawling;
+    }
     this.engine = new IndexEngine(this.engineOptions());
     this.setStatus({
       state: 'indexing',

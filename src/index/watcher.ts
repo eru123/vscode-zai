@@ -21,7 +21,7 @@ export interface WatcherHandle {
  */
 export interface WatcherFs {
   /** `vscode.workspace.findFiles(include, exclude)`, as fs paths. */
-  findFiles(include: string, exclude: string | undefined): Promise<string[]>;
+  findFiles(include: string, exclude: string | undefined, maxResults?: number): Promise<string[]>;
   /** `vscode.workspace.fs.readFile`; `undefined` when the file is unreadable. */
   readFile(fsPath: string): Promise<Uint8Array | undefined>;
   /** `vscode.workspace.fs.stat`; `undefined` when the path is gone. */
@@ -63,6 +63,10 @@ export interface WatcherDeps {
     handler: () => Promise<WatcherCrawlResult>
   ) => { dispose(): void };
   maxFileSizeKb?: number;
+  /** The most paths one crawl lists; the search stops there. Defaults to 20,000. */
+  maxList?: number;
+  /** A crawl gives up listing and reading after this long and keeps what it has. */
+  crawlDeadlineMs?: number;
   /** Files that are never read, on top of the ignore files. */
   secretPatterns?: readonly string[];
   /** Lets the caller skip re-reading a file it already holds at the same mtime/size. */
@@ -94,7 +98,12 @@ const BUILTIN_EXCLUDES = [
 ];
 
 const DEBOUNCE_MS = 300;
-const READ_CONCURRENCY = 32;
+/** Files read at once during a crawl. Kept small: the crawl is background work on a machine that is busy. */
+const READ_CONCURRENCY = 4;
+/** Default cap on the paths one crawl lists. */
+const DEFAULT_MAX_LIST = 20_000;
+/** Default time budget for one crawl. */
+const DEFAULT_CRAWL_DEADLINE_MS = 90_000;
 /** A pathological glob must not explode into thousands of patterns. */
 const MAX_BRACE_EXPANSIONS = 64;
 
@@ -255,6 +264,11 @@ async function mapLimit<T>(
 export class WorkspaceWatcher {
   private readonly deps: WatcherDeps;
   private readonly maxFileSizeKb: number;
+  private readonly maxList: number;
+  private readonly crawlDeadlineMs: number;
+  private crawlDeadline = 0;
+  /** The last crawl's listing, reused when an ignore file changes. */
+  private listed: string[] = [];
   private readonly secretPatterns: readonly string[];
   private readonly decoder = new TextDecoder('utf-8');
   private readonly timers = new Map<string, NodeJS.Timeout>();
@@ -270,6 +284,8 @@ export class WorkspaceWatcher {
     this.deps = deps;
     this.maxFileSizeKb = deps.maxFileSizeKb ?? 1024;
     this.secretPatterns = deps.secretPatterns ?? [];
+    this.maxList = deps.maxList ?? DEFAULT_MAX_LIST;
+    this.crawlDeadlineMs = deps.crawlDeadlineMs ?? DEFAULT_CRAWL_DEADLINE_MS;
   }
 
   private editorSettings(): EditorExcludeSettings | null | undefined {
@@ -317,7 +333,7 @@ export class WorkspaceWatcher {
     return this.editorSettings()?.useIgnoreFiles ?? true;
   }
 
-  private async loadIgnoreFiles(): Promise<void> {
+  private async loadIgnoreFiles(candidates: readonly string[] = this.listed): Promise<void> {
     const stack = new IgnoreStack();
     // The built-ins go in the stack too, so a live change under `dist/` or
     // `build/` is dropped exactly like the crawl would have dropped the file.
@@ -336,28 +352,24 @@ export class WorkspaceWatcher {
         stack.add(zaiignore.split(/\r?\n/), '.');
       }
     }
-    // Nested ignore files are loaded up to depth 2, like the editor does for search.
-    const wanted = useGitignore ? ['**/.gitignore', '**/.zaiignore'] : ['**/.zaiignore'];
-    for (const pattern of wanted) {
-      let nested: string[] = [];
-      try {
-        nested = await this.deps.fs.findFiles(pattern, this.excludePattern());
-      } catch {
-        nested = [];
+    // Nested ignore files come from the crawl's own listing, up to depth 2,
+    // like the editor does for search; no second search for them.
+    const wanted = useGitignore ? new Set(['.gitignore', '.zaiignore']) : new Set(['.zaiignore']);
+    for (const fsPath of candidates) {
+      const rel = this.relativePath(fsPath);
+      if (!rel || !wanted.has(nodePath.basename(rel))) {
+        continue;
       }
-      for (const fsPath of nested) {
-        const rel = this.relativePath(fsPath);
-        if (!rel || rel.split('/').length > 2) {
-          continue;
-        }
-        const base = rel.split('/').slice(0, -1).join('/');
-        if (!base) {
-          continue;
-        }
-        const text = await this.readText(fsPath);
-        if (text) {
-          stack.add(text.split(/\r?\n/), base);
-        }
+      if (rel.split('/').length > 2) {
+        continue;
+      }
+      const base = rel.split('/').slice(0, -1).join('/');
+      if (!base) {
+        continue;
+      }
+      const text = await this.readText(fsPath);
+      if (text) {
+        stack.add(text.split(/\r?\n/), base);
       }
     }
     this.stack = stack;
@@ -404,19 +416,28 @@ export class WorkspaceWatcher {
   /** Lists every workspace file and reads the ones the caller does not hold. */
   async crawl(): Promise<WatcherCrawlResult> {
     this.refreshExcludes();
-    await this.loadIgnoreFiles();
-    const paths = await this.deps.fs.findFiles('**/*', this.excludePattern());
+    // One enumeration serves everything: the crawl itself and the nested
+    // ignore files, which are picked out of the same list instead of searched for again.
+    this.crawlDeadline = Date.now() + this.crawlDeadlineMs;
+    const paths = await this.deps.fs.findFiles('**/*', this.excludePattern(), this.maxList);
+    this.listed = paths;
+    await this.loadIgnoreFiles(paths);
     const seen = new Set<string>();
     let done = 0;
     const report = this.deps.onProgress;
+    let expired = false;
     await mapLimit(paths, READ_CONCURRENCY, async (fsPath) => {
+      if (this.disposed || Date.now() > this.crawlDeadline) {
+        expired = true;
+        return;
+      }
       await this.crawlOne(fsPath, seen);
       done += 1;
       if (report && (done % 50 === 0 || done === paths.length)) {
         report(done, paths.length);
       }
     });
-    return { files: seen.size, paths: [...seen], complete: !this.disposed };
+    return { files: seen.size, paths: [...seen], complete: !this.disposed && !expired && paths.length < this.maxList };
   }
 
   /** Crawls every workspace file once and installs the change watcher. */

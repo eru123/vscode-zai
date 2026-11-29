@@ -18,6 +18,8 @@ export interface WorkspaceFacts {
 }
 
 export interface WorkspaceMapSettings {
+  /** Workspace-relative paths already listed by the codebase index, for the file tree. */
+  listFiles?: () => string[] | undefined;
   /** Extra glob patterns kept out of the file tree. */
   exclude?: readonly string[];
   maxTreeEntries?: number;
@@ -32,7 +34,6 @@ const MAX_MANIFEST_CHARS = 512 * 1024;
 const DEFAULT_TREE_LINES = 120;
 const DEFAULT_TREE_ENTRIES = 400;
 const DEFAULT_TREE_DEPTH = 4;
-const TREE_EXCLUDE = '**/{node_modules,.git,dist,out,build,vendor,.venv}/**';
 
 const MANIFEST_NAMES = [
   'package.json',
@@ -196,9 +197,10 @@ async function detectStack(
     }
   }
 
-  const csproj = await vs.workspace.findFiles(new vs.RelativePattern(folder, '*.csproj'), undefined, 1);
-  if (csproj.length > 0) {
-    out.push(`.NET project ${nodePath.basename(csproj[0].fsPath, '.csproj')}`);
+  // Read the folder's own entries rather than searching the tree for one file.
+  const csproj = (await listDirectory(vs, folder)).find((name) => name.endsWith('.csproj'));
+  if (csproj) {
+    out.push(`.NET project ${nodePath.basename(csproj, '.csproj')}`);
   }
   if (manifests.has('Dockerfile')) {
     out.push('Docker');
@@ -288,6 +290,16 @@ function indent(text: string, prefix: string): string {
  * and the project instructions. Everything is capped so a huge repository
  * cannot fill the prompt.
  */
+/** Entry names of a directory through the workspace file system; a missing directory is empty. */
+async function listDirectory(vs: typeof import('vscode'), dir: import('vscode').Uri): Promise<string[]> {
+  try {
+    const entries = await vs.workspace.fs.readDirectory(dir);
+    return entries.filter(([, type]) => type === vs.FileType.File || type === vs.FileType.SymbolicLink).map(([name]) => name);
+  } catch {
+    return [];
+  }
+}
+
 export async function collectWorkspaceFacts(
   folders: readonly vscode.Uri[],
   settings: WorkspaceMapSettings = {}
@@ -335,12 +347,9 @@ export async function collectWorkspaceFacts(
       facts.instructions.push({ path: vs.Uri.joinPath(folder, 'AGENTS.md').fsPath, text: agents });
     }
 
-    const rules = await vs.workspace.findFiles(
-      new vs.RelativePattern(folder, '.zai/rules/*.md'),
-      undefined,
-      50
-    );
-    const ordered = [...rules].sort((a, b) => (a.fsPath < b.fsPath ? -1 : a.fsPath > b.fsPath ? 1 : 0));
+    const rulesDir = vs.Uri.joinPath(folder, '.zai', 'rules');
+    const ruleNames = (await listDirectory(vs, rulesDir)).filter((name) => name.endsWith('.md')).sort();
+    const ordered = ruleNames.slice(0, 50).map((name) => vs.Uri.joinPath(rulesDir, name));
     for (const uri of ordered) {
       const text = await readCapped(vs.workspace.fs, uri, MAX_INSTRUCTION_CHARS, decoder);
       if (text) {
@@ -348,16 +357,18 @@ export async function collectWorkspaceFacts(
       }
     }
 
-    const found = await vs.workspace.findFiles(
-      new vs.RelativePattern(folder, '**/*'),
-      TREE_EXCLUDE,
-      maxEntries * 2
-    );
-    const paths = found
-      .map((uri) => nodePath.relative(path, uri.fsPath).split(nodePath.sep).join('/'))
+    // The tree comes from the codebase index's own listing; the prompt never
+    // searches the workspace itself.
+    const listed = settings.listFiles?.() ?? [];
+    const prefix = nodePath.basename(path) + '/';
+    const paths = listed
+      .map((relative) => (relative.startsWith(prefix) ? relative.slice(prefix.length) : relative))
       .filter((relative) => relative.length > 0 && !extraExcludes.some((re) => re.test(relative)))
       .slice(0, maxEntries);
-    const tree = renderTree(paths, maxLines, DEFAULT_TREE_DEPTH);
+    const tree =
+      paths.length > 0
+        ? renderTree(paths, maxLines, DEFAULT_TREE_DEPTH)
+        : '(file tree not available yet; the index is still building)';
     trees.push(folders.length > 1 ? `${facts.folders[facts.folders.length - 1].name}/\n${indent(tree, '  ')}` : tree);
   }
 

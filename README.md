@@ -207,10 +207,10 @@ What the index respects:
 - `.zaiignore` in each workspace folder, with the same syntax as `.gitignore`
 - A built-in list: `node_modules`, `.git`, `dist`, `out`, `build`, `.venv`, `vendor`, `coverage`
 - The editor's own `files.exclude`, `search.exclude` and `files.watcherExclude`, and `index.exclude` for extras, all in the same glob syntax (braces expand; a directory pattern also excludes its contents)
-- `index.maxFileSizeKb` (1024) and `index.maxFiles` (10,000; the oldest file is evicted past the cap)
+- `index.maxFileSizeKb` (1024) and `index.maxFiles` (5,000; the listing stops at twice that and the oldest file is evicted past the cap)
 - The secret patterns below
 
-Changing any of those settings rebuilds the index. On a 5,000-file monorepo the first crawl takes about seven seconds and some 260 MB of memory; search answers in around ten milliseconds.
+Changing any of those settings rebuilds the index. The workspace is enumerated exactly once per crawl (the file tree in the system prompt comes from that same listing), files are read four at a time, a crawl gives up after 90 seconds and keeps what it has, and it starts 15 seconds after the chat is first opened so it never competes with your first message. On a 5,000-file monorepo the crawl takes a few seconds and some 260 MB of memory; search answers in around ten milliseconds.
 
 The snapshot is persisted as `lexicon.json` under the extension's global storage, loaded before the crawl so search works right after startup, and saved two seconds after a change. A file watcher keeps it current. While a crawl runs, the progress line under the header shows "Indexing workspace · N of M files"; once it is done, the footer under the composer says "Index ready". **Re-index workspace** in the **⋯** menu, **ZAI: Rebuild Codebase Index**, and `/index rebuild` crawl again. The index starts when the chat is first shown.
 
@@ -344,7 +344,7 @@ The model menu in the composer toolbar offers the three `models.*` values plus `
 | Setting | Default | What it controls |
 | --- | --- | --- |
 | `index.enabled` | `true` | Keep a codebase index for `codebase_search`. |
-| `index.maxFiles` | `10000` | Most files the index holds. |
+| `index.maxFiles` | `5000` | Most files the index holds; the crawl lists at most twice as many paths. |
 | `index.maxFileSizeKb` | `1024` | Files larger than this are left out of the index. |
 | `index.exclude` | `[]` | Extra glob patterns for files the index should skip, on top of `.gitignore` and `.zaiignore`. |
 | `index.secretPatterns` | `.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `.npmrc`, `.netrc`, `credentials`, `*.kdbx` | Files the agent never reads or indexes. |

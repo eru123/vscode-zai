@@ -247,6 +247,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           search: (query, limit) => index.search(query, limit),
           rebuild: () => index.rebuild(),
           setHints: (hints) => index.setHints({ open: [...hints] }),
+          filePaths: () => index.filePaths(),
         }
       : undefined,
     harness: {
@@ -393,11 +394,24 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     gitDiffFor: gitDiffSection,
   });
 
+  // The index crawls once the chat has been open for a moment, never in the
+  // middle of a first exchange on a slow machine: the crawl is background work.
+  const INDEX_DELAY_MS = 15_000;
+  let indexTimer: ReturnType<typeof setTimeout> | undefined;
   let indexStarted = false;
+  const startIndex = () => {
+    if (!index || indexStarted) {
+      return;
+    }
+    indexStarted = true;
+    index.start(folderUris()).catch((err) => log.write(`index start failed: ${String(err)}`));
+  };
   const startBackgroundWork = () => {
-    if (index && !indexStarted) {
-      indexStarted = true;
-      index.start(folderUris()).catch((err) => log.write(`index start failed: ${String(err)}`));
+    if (index && !indexStarted && !indexTimer) {
+      indexTimer = setTimeout(() => {
+        indexTimer = undefined;
+        startIndex();
+      }, INDEX_DELAY_MS);
     }
     void connectMcp();
   };
@@ -409,7 +423,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const stopStatus = index.onStatus((status) =>
       chatPanel.post({ type: 'indexStatus', status })
     );
-    context.subscriptions.push({ dispose: stopStatus });
+    context.subscriptions.push({
+      dispose: () => {
+        stopStatus();
+        if (indexTimer) {
+          clearTimeout(indexTimer);
+        }
+      },
+    });
   }
 
   // --- MCP servers (user-configured) ---
@@ -503,6 +524,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   });
 
   const rebuildIndex = vscode.commands.registerCommand('zai.index.rebuild', async () => {
+    if (index && !indexStarted) {
+      if (indexTimer) {
+        clearTimeout(indexTimer);
+        indexTimer = undefined;
+      }
+      startIndex();
+    }
     if (!index) {
       vscode.window.showInformationMessage(
         'ZAI: the codebase index is off (zaiAutocomplete.index.enabled).'

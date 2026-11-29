@@ -52,6 +52,8 @@ export interface ChatIndexAdapter {
   search(query: string, limit?: number): Promise<unknown[]>;
   rebuild?(): Promise<void>;
   setHints?(hints: readonly string[]): void;
+  /** Workspace-relative paths the index holds, for the workspace map's file tree. */
+  filePaths?(): string[];
 }
 
 export interface ChatServiceDeps {
@@ -782,12 +784,18 @@ export class ChatService {
 
   private async workspaceFacts(settings: AssistantSettings): Promise<WorkspaceFacts | undefined> {
     const folders = (vscode.workspace.workspaceFolders ?? []).map((folder) => folder.uri);
-    const key = `${workspaceStorageKey(folders.map((folder) => folder.fsPath))}:${settings.index.exclude.join(',')}`;
+    // The index's file count is part of the key, so the tree fills in once the index is ready.
+    const index = this.deps.index;
+    const key = `${workspaceStorageKey(folders.map((folder) => folder.fsPath))}:${settings.index.exclude.join(',')}:${index?.status().files ?? 0}`;
     if (this.facts && this.factsKey === key) {
       return this.facts;
     }
     try {
-      this.facts = await collectWorkspaceFacts(folders, { exclude: settings.index.exclude });
+      const listFiles = index?.filePaths ? () => index.filePaths!() : undefined;
+      this.facts = await collectWorkspaceFacts(folders, {
+        exclude: settings.index.exclude,
+        listFiles,
+      });
       this.factsKey = key;
     } catch (err) {
       this.logError('could not collect workspace facts', err);

@@ -100,7 +100,7 @@ export function readAssistantSettings(): AssistantSettings {
     commandTimeoutMs: get('agent.commandTimeoutMs', 120_000),
     index: {
       enabled: get('index.enabled', true),
-      maxFiles: get('index.maxFiles', 10_000),
+      maxFiles: get('index.maxFiles', 5_000),
       maxFileSizeKb: get('index.maxFileSizeKb', 1024),
       exclude: get('index.exclude', []),
       secretPatterns: get('index.secretPatterns', [...DEFAULT_SECRET_PATTERNS]),

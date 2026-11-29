@@ -47,6 +47,7 @@ Breaking: `engines.vscode` is now `^1.95.0` (it was `^1.84.0`).
 - Local BM25 index over symbol-aware chunks, with a symbol outline per file and a boost for open files
 - Respects `.gitignore`, `.zaiignore`, built-in excludes, the editor's `files.exclude`, `search.exclude` and `files.watcherExclude`, `index.exclude`, size and file-count limits, and the secret patterns; setting changes rebuild it
 - Snapshot persisted under global storage, loaded before the crawl, kept current by a file watcher
+- One workspace enumeration per crawl (nested ignore files and the system prompt's file tree come from the same listing), four files read at a time, a 90-second crawl budget, a listing cap of twice `index.maxFiles`, and the crawl starts 15 seconds after the chat opens so it never competes with a first message; `index.maxFiles` defaults to 5,000
 - `codebase_search` tool, `/index`, `/index rebuild`, `ZAI: Rebuild Codebase Index`, and a status chip in the chat header
 - Optional local embedding ranker fused with BM25 (`index.embeddings`, off by default): the worker and the fusion ship, the model runtime does not; measured too slow and too memory-hungry on an older CPU to enable by default
 

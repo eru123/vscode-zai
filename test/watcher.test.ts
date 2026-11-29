@@ -26,7 +26,7 @@ interface FakeEntry {
 class FakeWorkspace implements WatcherFs {
   readonly files = new Map<string, FakeEntry>();
   readonly directories = new Set<string>();
-  readonly findCalls: { include: string; exclude: string | undefined }[] = [];
+  readonly findCalls: { include: string; exclude: string | undefined; maxResults?: number }[] = [];
   readonly reads: string[] = [];
   watchCallback?: (kind: 'create' | 'change' | 'delete', fsPath: string) => void;
   watchDisposed = 0;
@@ -47,12 +47,13 @@ class FakeWorkspace implements WatcherFs {
     return this;
   }
 
-  async findFiles(include: string, exclude: string | undefined): Promise<string[]> {
-    this.findCalls.push({ include, exclude });
+  async findFiles(include: string, exclude: string | undefined, maxResults?: number): Promise<string[]> {
+    this.findCalls.push({ include, exclude, maxResults });
     const name = include === '**/*' ? undefined : include.replace(/^\*\*\//, '');
-    return [...this.files.keys()].filter(
+    const all = [...this.files.keys()].filter(
       (fsPath) => name === undefined || nodePath.basename(fsPath) === name
     );
+    return maxResults === undefined ? all : all.slice(0, maxResults);
   }
 
   async readFile(fsPath: string): Promise<Uint8Array | undefined> {
@@ -375,9 +376,10 @@ test('the findFiles exclude carries the editor and index excludes, and only the 
   // Disabled entries are not excludes, even though the built-ins mention similar names.
   assert.equal(exclude.has('**/dist'), false);
   assert.equal(exclude.has('watcher-hidden.ts'), false);
-  // Nested ignore files are looked up with the same exclude.
-  const nested = h.ws.findCalls.find((call) => call.include === '**/.gitignore');
-  assert.ok(excludeSet(nested?.exclude).has('**/node_modules/**'));
+  // One enumeration per crawl: nested ignore files come out of the same listing.
+  assert.equal(h.ws.findCalls.filter((call) => call.include === '**/*').length, 1);
+  assert.equal(h.ws.findCalls.length, 1);
+  assert.equal(crawl?.maxResults, 20_000, 'the listing is capped');
 });
 
 test('excluded files are never read, and surviving files are read once', async () => {
@@ -411,9 +413,8 @@ test('search.useIgnoreFiles: false disables .gitignore but keeps .zaiignore', as
   assert.ok(!paths.includes('zai-ignored/y.ts'), '.zaiignore still applies');
   assert.ok(!paths.includes('hidden.ts'), 'files.exclude still applies');
   assert.ok(!paths.includes('.env'), 'secret patterns still apply');
-  // .gitignore files are no longer looked up for nesting; .zaiignore still is.
-  assert.equal(h.ws.findCalls.some((call) => call.include === '**/.gitignore'), false);
-  assert.equal(h.ws.findCalls.some((call) => call.include === '**/.zaiignore'), true);
+  // Still a single enumeration; which nested ignore files apply is decided from that list.
+  assert.equal(h.ws.findCalls.length, 1);
   assert.equal(result.files, paths.length);
 });
 
