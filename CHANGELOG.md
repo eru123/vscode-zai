@@ -12,14 +12,30 @@ Breaking: `engines.vscode` is now `^1.95.0` (it was `^1.84.0`).
 - Sessions saved per workspace: history, rename, delete, export to Markdown (`ZAI: Export Chat to Markdown`, `/export`), automatic titles
 - Compaction of older turns when the conversation passes `chat.contextBudgetTokens`, and `/compact` on demand
 - Context chips: Add file, Selection, Diagnostics
+- `#src/app.ts:12-40` references in a message become line-range file attachments
+- Image attachments (paste or pick): described by `glm-4.6v` on the same key, thumbnail kept on the message
 - Slash commands: `/new`, `/clear`, `/help`, `/compact`, `/index`, `/index rebuild`, `/model <id>`, `/mode ask|agent`, `/review [focus]`, `/export`
 - Custom prompts from `.zai/prompts/*.md` with `${selection}`, `${file}`, and `${input}`
 - Project instructions from `AGENTS.md` and `.zai/rules/*.md`, plus a workspace map (stack, file tree, README head) in the system prompt
+- Skills: `.zai/skills/*/SKILL.md` and `~/.agents/skills/*/SKILL.md` listed in the system prompt, loaded on demand with `load_skill`
+- `recall_sessions` searches the workspace's other chats and returns clipped excerpts
+
+### Harness
+
+- Event-driven runtime around the agent loop with hooks at `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`, `SubagentStop`, `PreCompact` and `Notification`, configured in `.zai/hooks.json` and the `hooks` setting (Claude Code shape: exit 2 blocks, JSON stdout decides, plain stdout is context)
+- A `Stop` hook can send the agent back to work, up to three times a turn
+- Sub-agents through `dispatch_agent`: built-in `explorer`, `planner`, `reviewer`, `fixer`, plus `.zai/agents/*.md`; `wait: true` for the report now, `wait: false` to end the reply and resume the chat when the child finishes, with the child's transcript on a card
+
+### Background reviewer
+
+- Watches saves, idle edits and diagnostics; asks `models.fast` whether there is a bug, improvement, missing test or next step worth offering, and shows offers on a Suggestions card with Apply in chat and Dismiss
+- New problems in a touched file become an offer without a model call; an idle sweep reviews the working-tree diff every ten minutes
+- Rate limits, a confidence threshold, deduplication and a quota guard; a notification when the chat is hidden; Watch chip, `ZAI: Toggle Background Reviewer`, `ZAI: Review My Changes Now`, `ZAI: Clear Suggestions`
 
 ### Agent
 
-- Tools: `read_file`, `list_dir`, `glob`, `grep`, `get_diagnostics`, `get_symbols`, `get_open_files`, `open_file`, `git_status`, `git_diff`, `codebase_search`, `write_file`, `edit_file`, `run_command`, `run_task`, `git_commit`, `todo`, `ask_user`
-- Edits applied as one `WorkspaceEdit` per tool call, so Ctrl+Z reverts a call in one step; diffs on the tool card
+- Tools: `read_file`, `list_dir`, `glob`, `grep`, `get_diagnostics`, `get_symbols`, `get_open_files`, `open_file`, `git_status`, `git_diff`, `codebase_search`, `write_file`, `edit_file`, `run_command`, `run_task`, `git_commit`, `todo`, `ask_user`, `dispatch_agent`, `load_skill`, `recall_sessions`
+- Edits applied as one `WorkspaceEdit` per tool call, so Ctrl+Z reverts a call in one step; every edit of a reply is also on a changes card with **Undo all**; diffs on the tool card
 - Commands run in the ZAI terminal with output captured through shell integration; a built-in denylist, `agent.commandDenylist`, and `agent.commandAsklist` with a confirmation card
 - Writes and command working directories confined to the workspace unless `agent.allowOutsideWorkspace` is set; secret files never read, indexed, or written
 - `todo` plan card and `ask_user` question card in the chat
@@ -28,10 +44,10 @@ Breaking: `engines.vscode` is now `^1.95.0` (it was `^1.84.0`).
 ### Codebase index
 
 - Local BM25 index over symbol-aware chunks, with a symbol outline per file and a boost for open files
-- Respects `.gitignore`, `.zaiignore`, built-in excludes, `index.exclude`, size and file-count limits, and the secret patterns
+- Respects `.gitignore`, `.zaiignore`, built-in excludes, the editor's `files.exclude`, `search.exclude` and `files.watcherExclude`, `index.exclude`, size and file-count limits, and the secret patterns; setting changes rebuild it
 - Snapshot persisted under global storage, loaded before the crawl, kept current by a file watcher
 - `codebase_search` tool, `/index`, `/index rebuild`, `ZAI: Rebuild Codebase Index`, and a status chip in the chat header
-- `index.embeddings` and `index.embeddingModel` are reserved for a semantic layer; this build is lexical only
+- Optional local embedding ranker fused with BM25 (`index.embeddings`, off by default): the worker and the fusion ship, the model runtime does not; measured too slow and too memory-hungry on an older CPU to enable by default
 
 ### Editor integration
 
@@ -54,6 +70,7 @@ Breaking: `engines.vscode` is now `^1.95.0` (it was `^1.84.0`).
 
 - Extension host bundled with esbuild, chat webview built with Vite
 - `npm run build`, `npm test`, and `npm run test:ui`
+- `npm run test:e2e`: a real VS Code extension host (`@vscode/test-electron`) runs Ask, Agent edit, Undo all, command capture, quota and index against the live Coding Plan; `test/live.test.ts` covers the streaming, quota and web endpoints when `ZAI_LIVE=1`
 - Published to GitHub Releases and Open VSX from a `v*` tag
 
 ## 0.2.0

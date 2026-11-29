@@ -77,6 +77,11 @@ Under the message box, three buttons attach context to the next message without 
 
 The content is captured once (a file when you pick it, the selection and the problems when you send), so later turns see the same text. Files that match the secret patterns are refused.
 
+Two more ways to point at code and one to show a picture:
+
+- Type `#src/app.ts`, `#src/app.ts:12`, or `#src/app.ts:12-40` anywhere in the message. The token becomes a file attachment holding just those lines, and the message shows `src/app.ts:L12-40` in its place. Paths with spaces go in quotes: `#"my folder/notes.md":3-9`. A bare `#word` is left alone.
+- **Add image** (or paste an image into the message box) attaches a screenshot or photo. The chat model is text-only, so each image is first described by a vision model on the same key (`glm-4.6v`, falling back to `glm-5.3-flash`), and the description is what the chat model reads; the thumbnail stays on the message. Error messages in screenshots come through verbatim.
+
 ### Slash commands
 
 Type `/` to see the list with descriptions; arrow keys and Enter pick one.
@@ -127,7 +132,7 @@ Read-only tools run in parallel when the model asks for several at once; anythin
 
 **Mode gating.** The model is offered only the tools its mode allows: read tools in Ask, everything in Agent. A restricted workspace always gets read tools only, whatever the mode, and the write and execute tools refuse with a message that says to trust the workspace.
 
-**Edits.** `edit_file` and `write_file` go through one `WorkspaceEdit` per call, so each call is one step in the editor's undo stack: Ctrl+Z (Edit > Undo) in that editor reverts the whole call, across every file it touched. The edit is saved to disk after it lands, so a command that follows sees the new text. The diff is on the tool card. Relative paths resolve against the first workspace folder. Writes are confined to the workspace folders; `agent.allowOutsideWorkspace` lifts that.
+**Edits.** `edit_file` and `write_file` go through one `WorkspaceEdit` per call, so each call is one step in the editor's undo stack: Ctrl+Z (Edit > Undo) in that editor reverts the whole call, across every file it touched. Every edit of a reply is also collected on a **changes card** under that reply ("2 files changed, +12 −4"), and its **Undo all** reverts the whole reply in one go, later edits first. The edit is saved to disk after it lands, so a command that follows sees the new text. The diff is on the tool card. Relative paths resolve against the first workspace folder. Writes are confined to the workspace folders; `agent.allowOutsideWorkspace` lifts that.
 
 **Commands.** `run_command` runs in a terminal named **ZAI**, reused per working directory, and captures the output through the editor's shell integration: the exit code and the text come back to the model. Without shell integration the command still runs, but the output is not captured and the model is told to ask you for it. ANSI escape sequences are stripped, and long output is cut to its head and tail before it reaches the model (`chat.maxToolResultChars`). A command is interrupted after `agent.commandTimeoutMs` (two minutes by default). The working directory must be inside the workspace unless `agent.allowOutsideWorkspace` is set.
 
@@ -150,24 +155,74 @@ It is a rail against the obvious catastrophes, not a sandbox. Add to it with `ag
 
 **Budget.** A turn stops after `chat.maxSteps` tool rounds (25 by default). Tool results longer than `chat.maxToolResultChars` are cut to their head and tail before the model sees them.
 
+## Hooks and sub-agents
+
+The chat runs on a small harness around the agent loop. Every transition is an event, and two things can plug into it: hooks, which run commands at fixed points, and sub-agents, which the model can hand work to.
+
+**Hooks** live in `.zai/hooks.json` in a workspace folder (and in the `hooks` setting, which is merged after the files), in the shape Claude Code uses:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "edit_file|write_file", "hooks": [ { "type": "command", "command": "npm run lint", "timeout": 30 } ] }
+    ],
+    "Stop": [ { "hooks": [ { "type": "command", "command": "node .zai/checks/done.js" } ] } ]
+  }
+}
+```
+
+The events are `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`, `SubagentStop`, `PreCompact` and `Notification`. `matcher` is a regular expression tested against the tool name; a missing matcher matches everything. Each command runs in the first workspace folder with the event as JSON on stdin (`event`, `sessionId`, `cwd`, `toolName`, `toolInput`, `toolResult`, `prompt`, `agent`, `stopReason`) and `ZAI_HOOK_EVENT`, `ZAI_SESSION_ID`, `ZAI_HOOK_TOOL` in the environment. It is killed after `timeout` seconds (30 by default). What it says back:
+
+- **exit 2** blocks the action; its stderr (or stdout) is told to the model.
+- **exit 0 with JSON** decides: `{"decision":"block","reason":"…"}` blocks, `{"continue":true}` sends the agent back to work at `Stop` or `SubagentStop` (at most three times per turn), `{"updatedInput":{…}}` replaces a tool's input when it still passes the tool's schema.
+- **exit 0 with plain text** adds the text as context for the model (shown as `[context]` on your prompt, `[hook]` on a tool result).
+
+Anything else, including a crash or a timeout, is treated as allowed and reported as a failed hook in the chat. Hook events show as a one-line badge above the composer. Hooks are commands from the repository, so they run with your trust decision on the workspace; the file is re-read when it changes.
+
+**Sub-agents.** `dispatch_agent` hands a self-contained task to a child agent with a fresh context, its own tools, model and step budget. Four come built in: `explorer` (reads the codebase and reports facts), `planner`, `reviewer`, and `fixer` (full tools). Projects add their own as markdown in `.zai/agents/`:
+
+```markdown
+---
+name: migrate
+description: Plans and applies a database migration in this repo
+tools: read_file, edit_file, run_command
+model: glm-5.3
+maxSteps: 15
+---
+You are the migration agent. Read db/migrations first, follow the numbering, and run the migration tests before you report.
+```
+
+With `wait: true` the reply waits for the child's report and the tool result is the report. With `wait: false` (the default) the reply ends, the child keeps running in the background, and when it finishes its report arrives as a **Sub-agent report** message and the chat runs again from there, so long tasks do not hold the reply open. A sub-agent's transcript (its steps, tool calls, and report) is shown on a card under the reply; `SubagentStop` hooks run before the report is accepted. `stop` cancels the sub-agents of the reply too.
+
 ## Codebase index
 
 The index is local and lexical: every file is split into chunks along symbol boundaries, tokenized, and scored with BM25. A search returns the best chunk per file, with a line range and a snippet, boosted for files that are open in the editor. The model reaches it through `codebase_search`, which it is told to try before `grep` when it does not know the exact identifier.
 
 What the index respects:
 
-- `.gitignore` in each workspace folder and in its direct subfolders
+- `.gitignore` in each workspace folder and in its direct subfolders, unless `search.useIgnoreFiles` is off
 - `.zaiignore` in each workspace folder, with the same syntax as `.gitignore`
 - A built-in list: `node_modules`, `.git`, `dist`, `out`, `build`, `.venv`, `vendor`, `coverage`
-- `index.exclude`, extra globs in `files.exclude` syntax
+- The editor's own `files.exclude`, `search.exclude` and `files.watcherExclude`, and `index.exclude` for extras, all in the same glob syntax (braces expand; a directory pattern also excludes its contents)
 - `index.maxFileSizeKb` (1024) and `index.maxFiles` (10,000; the oldest file is evicted past the cap)
-- The secret patterns above
+- The secret patterns below
 
-It does not read `files.exclude` or `search.exclude`; put project-specific excludes in `index.exclude`.
+Changing any of those settings rebuilds the index. On a 5,000-file monorepo the first crawl takes about seven seconds and some 260 MB of memory; search answers in around ten milliseconds.
 
 The snapshot is persisted as `lexicon.json` under the extension's global storage, loaded before the crawl so search works right after startup, and saved two seconds after a change. A file watcher keeps it current. The chip in the chat header shows the state (off, idle, indexing, ready with the file count, or error); click it when it says ready or error to rebuild. **ZAI: Rebuild Codebase Index** and `/index rebuild` do the same. The index starts when the chat is first shown.
 
-Semantic search is optional and runs a local embedding model beside BM25; the two rankings are fused, so paraphrased queries find code that keyword search misses. The model runtime is not bundled: install it in the extension folder with `npm install --no-save @huggingface/transformers onnxruntime-node`, keep `index.embeddings` on, and the first index downloads `index.embeddingModel` (about 23 MB, quantized) into the extension's global storage. Nothing is sent anywhere; vectors are cached per chunk so only changed chunks re-embed. Until the runtime is present, or whenever the model fails to load, the index stays lexical and the output channel says so once. `node scripts/check-embed.mjs` measures cold start, throughput, memory and download size on your machine before you commit to shipping it.
+Semantic search is experimental and off by default. It runs a local embedding model beside BM25 and fuses the two rankings, so paraphrased queries find code that keyword search misses; the model runtime is not bundled: install it in the extension folder with `npm install --no-save @huggingface/transformers onnxruntime-node`, turn `index.embeddings` on, and the first index downloads `index.embeddingModel` (about 23 MB, int8) into the extension's global storage. Nothing is sent anywhere; vectors are cached per chunk so only changed chunks re-embed. Measured on a 2013 desktop: about 4 files per second and a peak of 1.6 GB of memory while embedding, against a budget of 50 files per second and 300 MB, which is why it is opt-in. `node scripts/check-embed.mjs` prints the numbers for your machine. Until the runtime is present, or whenever the model fails to load, the index stays lexical and the output channel says so once.
+
+## Background reviewer
+
+While you work, the extension watches what changes and offers help when it finds something worth offering. It is on by default; the **Watch** chip in the chat header turns it off, and **ZAI: Toggle Background Reviewer** does the same.
+
+- **On save**, and again once you have stopped editing a file for `observe.idleSeconds` (45), it takes what changed in that file (the git diff when the folder is a repository, otherwise the edits since it started watching), the file's problems, and asks `glm-5.3-flash` whether there is something concrete to say. An offer is one of: a **bug** it can point at in the diff, a small **improvement**, a missing **test**, or a strongly implied **next step**. It is told to stay quiet otherwise.
+- **New problems** in a file you just touched become an offer at once, with no model call.
+- **Every `observe.idleSweepMinutes` (10)** while you are idle with uncommitted changes, it reviews the whole working-tree diff for bugs and improvements, up to five findings a sweep.
+
+Offers collect on the **Suggestions** card above the composer, newest first, each with its kind, the file and line, and a confidence. **Apply in chat** starts an Agent turn with the suggestion and the file attached; the × dismisses it; **Clear** drops them all. When the chat is not on screen and an offer reaches `observe.popupConfidence`, a single notification offers to open the chat. At most `observe.maxPerHour` offers an hour are made, an offer with the same title on the same file is not repeated within ten minutes, and model reviews pause when the plan's quota is above 90% used. **ZAI: Review My Changes Now** reviews the active file and the working tree immediately; **ZAI: Clear Suggestions** empties the card.
 
 ## Project instructions
 
@@ -196,6 +251,14 @@ Servers under `zaiAutocomplete.mcp.servers` are connected when the chat opens an
 ```
 
 Each server's tools are listed once and exposed as `mcp_<server>_<tool>`, with the server's own description and schema. A server that declares `readOnlyHint` on a tool makes it a read tool, available in Ask mode; everything else is a write tool, Agent mode only. A server that fails to connect is reported in a warning and in the **ZAI** output channel; the others still work. The connect timeout is 20 seconds. stdio servers inherit the editor's environment plus the `env` you give them, and their stderr goes to the output channel. Values in `env` and `headers` are redacted from logs.
+
+### Skills
+
+Skills are packaged workflows: a folder with a `SKILL.md` that holds instructions, and often scripts beside it. The project's `.zai/skills/*/SKILL.md` and your own `~/.agents/skills/*/SKILL.md` are listed by name and description in every turn's system prompt (60 at most), and the model pulls one in with the `load_skill` tool before it relies on it. A skill's frontmatter is `name` and `description`; the body is the instruction. Loaded skills stay listed for the rest of the session. The user folder is only ever read.
+
+### Recalling past chats
+
+`recall_sessions` searches your other chats in this workspace and returns clipped excerpts of the best-matching messages, so an earlier decision or debugging session can be pulled into the current one without retyping it. It skips the chat it is called from.
 
 ## Editor integration
 
@@ -283,7 +346,7 @@ The model picker in the chat header offers the three `models.*` values plus `glm
 | `index.maxFileSizeKb` | `1024` | Files larger than this are left out of the index. |
 | `index.exclude` | `[]` | Extra glob patterns for files the index should skip, on top of `.gitignore` and `.zaiignore`. |
 | `index.secretPatterns` | `.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `.npmrc`, `.netrc`, `credentials`, `*.kdbx` | Files the agent never reads or indexes. |
-| `index.embeddings` | `true` | Fuse a local embedding ranker into `codebase_search`. Needs the optional model runtime installed (see Codebase index); falls back to BM25 without it. |
+| `index.embeddings` | `false` | Experimental: fuse a local embedding ranker into `codebase_search`. Needs the optional model runtime installed (see Codebase index); falls back to BM25 without it. |
 | `index.embeddingModel` | `Xenova/all-MiniLM-L6-v2` | Hugging Face model id for the local embedding model, downloaded on first use. |
 
 ### Web and MCP
@@ -292,6 +355,21 @@ The model picker in the chat header offers the three `models.*` values plus `glm
 | --- | --- | --- |
 | `web.searchEnabled` | `true` | Offer `web_search` and `web_read`, which use the Coding Plan's MCP servers. |
 | `mcp.servers` | `{}` | MCP servers to expose as tools, keyed by name: `{ command, args, env }` for stdio or `{ url, headers }` for HTTP. |
+| `hooks` | `{}` | Hooks in the `.zai/hooks.json` shape, merged after the project's files. See "Hooks and sub-agents". |
+
+### Background reviewer
+
+| Setting | Default | What it controls |
+| --- | --- | --- |
+| `observe.enabled` | `true` | Watch edits and make offers. The Watch chip toggles it. |
+| `observe.onSave` | `true` | Review a file shortly after it is saved. |
+| `observe.idleSeconds` | `45` | Review a file once editing has paused this long. |
+| `observe.idleSweepMinutes` | `10` | Review the whole working-tree diff this often while idle. |
+| `observe.minConfidence` | `0.6` | Offers below this confidence are dropped. |
+| `observe.popupConfidence` | `0.8` | Offers this strong also pop up as a notification when the chat is hidden. |
+| `observe.maxPerHour` | `6` | Most offers per hour. |
+| `observe.notify` | `true` | Show that notification at all. |
+| `observe.model` | (empty) | Model for the reviewer; empty uses `models.fast`. |
 
 ## Commands
 
@@ -314,6 +392,9 @@ The model picker in the chat header offers the three `models.*` values plus `glm
 | `ZAI: Rebuild Codebase Index` | Drops the index and crawls the workspace again |
 | `ZAI: Refresh Coding Plan Quota` | Asks Z.AI for the quota again |
 | `ZAI: Export Chat to Markdown` | Writes the current chat to a Markdown file and offers to open it |
+| `ZAI: Toggle Background Reviewer` | Turns the background reviewer on or off |
+| `ZAI: Review My Changes Now` | Reviews the active file and the working tree for bugs and improvements |
+| `ZAI: Clear Suggestions` | Dismisses every offer on the Suggestions card |
 
 There is no default keybinding that could shadow editor keys. To add your own, put entries like these in `keybindings.json`:
 
@@ -327,7 +408,7 @@ There is no default keybinding that could shadow editor keys. To add your own, p
 
 ## Privacy
 
-Each chat turn sends the system prompt (the workspace map, the project instruction files, the open files, the active file and its selection, and the problems summary), the recent conversation, the attachments you added, and the tool results the model asked for. `/review` sends the diff. `run_command` sends the command's output; MCP servers receive whatever the model sends them. The codebase index stays on the machine: searches return local chunks and nothing is uploaded for indexing. The quota request sends your key as authentication and nothing else. Inline completions send the prefix and suffix of the current file as described under "How it works".
+Each chat turn sends the system prompt (the workspace map, the project instruction files, the skill list, the open files, the active file and its selection, and the problems summary), the recent conversation, the attachments you added, and the tool results the model asked for. `/review` sends the diff. `run_command` sends the command's output; MCP servers receive whatever the model sends them. An attached image is sent once to the vision model for a description, and only that description goes into the chat. The background reviewer sends the changed lines of a file you edited, or the working-tree diff, to the fast model. Hooks run commands on your machine with the event as input; what they read is up to them. The codebase index stays on the machine: searches return local chunks and nothing is uploaded for indexing. The quota request sends your key as authentication and nothing else. Inline completions send the prefix and suffix of the current file as described under "How it works".
 
 There is no telemetry and no account. Requests carry your API key and go to `baseUrl`. If that trade is not acceptable for a file, do not attach it, or add its name to `index.secretPatterns` so the tools refuse it.
 
