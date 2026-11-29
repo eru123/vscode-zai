@@ -190,6 +190,7 @@ export class CodebaseIndex implements CodebaseSearch {
   private watcher?: WorkspaceWatcher;
   private folders: readonly vscode.Uri[] = [];
   private key = '';
+  private lastProgressAt = 0;
   private hints?: RelevanceHints;
   private current: IndexStatus = { state: 'idle', files: 0, chunks: 0, semantic: false };
   private saveTimer?: NodeJS.Timeout;
@@ -276,6 +277,16 @@ export class CodebaseIndex implements CodebaseSearch {
     return { ...this.engine.status(), semantic: this.semantic?.ready ?? false };
   }
 
+  /** Crawl progress for the chat's progress bar, throttled so it posts a few times a second at most. */
+  private reportCrawlProgress(done: number, total: number): void {
+    const now = Date.now();
+    if (done < total && now - this.lastProgressAt < 400) {
+      return;
+    }
+    this.lastProgressAt = now;
+    this.setStatus({ ...this.engineStatus(), state: 'indexing', indexed: done, total });
+  }
+
   /** Creates the worker-backed provider and wires the SemanticIndex to it. */
   private async startSemantic(): Promise<void> {
     const deps = this.semanticDeps;
@@ -353,6 +364,7 @@ export class CodebaseIndex implements CodebaseSearch {
         this.semantic?.removeFile(path);
         this.scheduleSave();
       },
+      onProgress: (done, total) => this.reportCrawlProgress(done, total),
     });
     this.watcher = watcher;
     try {

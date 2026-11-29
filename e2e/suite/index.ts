@@ -235,16 +235,20 @@ async function runSuite(): Promise<void> {
   say(`ZAI E2E in VS Code ${vscode.version} (${process.platform}/${process.arch})`);
   check('ZAI_API_KEY reached the extension host', SECRET.length > 0);
   // Compared, never printed: a login-shell ZAI_API_KEY (see runTests.mjs) or a
-  // truncated value would otherwise show up only as a confusing 401.
+  // truncated value would otherwise show up only as a confusing 401. The key
+  // may come from the environment instead of the file, in which case there is
+  // nothing to compare against.
   const fileKey = await nodeFs
     .readFile(KEY_FILE, 'utf8')
     .then((text) => text.trim())
     .catch(() => undefined);
-  check(
-    'ZAI_API_KEY in the host is the key from /tmp/zai-key',
-    SECRET.length > 0 && SECRET === fileKey,
-    SECRET === fileKey ? `${SECRET.length} chars` : `host has ${SECRET.length} chars, file has ${fileKey?.length ?? 0}`
-  );
+  if (fileKey !== undefined) {
+    check(
+      'ZAI_API_KEY in the host is the key from /tmp/zai-key',
+      SECRET === fileKey,
+      SECRET === fileKey ? `${SECRET.length} chars` : `host has ${SECRET.length} chars, file has ${fileKey.length}`
+    );
+  }
 
   // --- a. the extension is loaded, activated, and its commands exist ---
 

@@ -37,6 +37,9 @@ export const assistantMessageSchema = z.object({
   usage: usageSchema.optional(),
   error: z.string().optional(),
   cancelled: z.boolean().optional(),
+  /** The model and mode that produced the reply, for its meta line. */
+  model: z.string().optional(),
+  mode: chatModeSchema.optional(),
   createdAt: z.number(),
 });
 export type AssistantMessage = z.infer<typeof assistantMessageSchema>;

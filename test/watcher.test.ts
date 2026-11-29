@@ -426,6 +426,25 @@ test('isFresh keeps a file in the crawl without re-reading it', async () => {
   assert.equal(result.files, SURVIVORS.length);
 });
 
+test('onProgress reports files visited out of files found, ending at the total', async () => {
+  const h = harness();
+  const reports: [number, number][] = [];
+  const result = await h.watcher({ onProgress: (done, total) => reports.push([done, total]) }).start();
+  const found = await h.ws.findFiles('**/*', undefined);
+  assert.ok(reports.length >= 1, 'at least the final report');
+  assert.equal(reports[reports.length - 1]![0], found.length);
+  assert.equal(reports[reports.length - 1]![1], found.length);
+  for (const [done, total] of reports) {
+    assert.equal(total, found.length);
+    assert.ok(done >= 1 && done <= total);
+  }
+  for (let i = 1; i < reports.length; i++) {
+    assert.ok(reports[i]![0] > reports[i - 1]![0], 'done only grows');
+  }
+  // Skipped files still count as visited: the bar completes with the crawl.
+  assert.ok(result.files <= found.length);
+});
+
 test('oversized files, directories and vanished files are skipped', async () => {
   const h = harness();
   h.ws.add('big.ts', 'x'.repeat(2048));

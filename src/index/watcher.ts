@@ -69,6 +69,8 @@ export interface WatcherDeps {
   isFresh?: (path: string, stat: { mtime: number; size: number }) => boolean;
   onUpsert(path: string, text: string, stat: { mtime: number; size: number }): Promise<void>;
   onRemove(path: string): void;
+  /** Crawl progress: files visited so far out of every file found. */
+  onProgress?: (done: number, total: number) => void;
 }
 
 export interface WatcherCrawlResult {
@@ -405,7 +407,15 @@ export class WorkspaceWatcher {
     await this.loadIgnoreFiles();
     const paths = await this.deps.fs.findFiles('**/*', this.excludePattern());
     const seen = new Set<string>();
-    await mapLimit(paths, READ_CONCURRENCY, (fsPath) => this.crawlOne(fsPath, seen));
+    let done = 0;
+    const report = this.deps.onProgress;
+    await mapLimit(paths, READ_CONCURRENCY, async (fsPath) => {
+      await this.crawlOne(fsPath, seen);
+      done += 1;
+      if (report && (done % 50 === 0 || done === paths.length)) {
+        report(done, paths.length);
+      }
+    });
     return { files: seen.size, paths: [...seen], complete: !this.disposed };
   }
 

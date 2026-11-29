@@ -67,5 +67,8 @@ export const indexStatusSchema = z.object({
   chunks: z.number().int().optional(),
   semantic: z.boolean(),
   message: z.string().optional(),
+  /** During a crawl: files visited so far and every file found, for a progress bar. */
+  indexed: z.number().int().optional(),
+  total: z.number().int().optional(),
 });
 export type IndexStatus = z.infer<typeof indexStatusSchema>;

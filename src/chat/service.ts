@@ -154,6 +154,14 @@ function clipToRange(ref: AttachmentRef): AttachmentRef {
   }
   return { ...ref, content: lines.slice(start, end + 1).join('\n') };
 }
+
+/** "Selection in auth.ts:12-40", for the chip the composer offers when there is a selection. */
+function selectionLabel(editor: vscode.TextEditor): string {
+  const name = nodePath.basename(editor.document.uri.fsPath);
+  const start = editor.selection.start.line + 1;
+  const end = editor.selection.end.line + 1;
+  return `Selection in ${name}:${start === end ? start : `${start}-${end}`}`;
+}
 const MAX_TITLE_CHARS = 40;
 const MAX_TITLE_INPUT_CHARS = 2_000;
 const COMPACT_KEEP_TURNS = 1;
@@ -331,6 +339,36 @@ export class ChatService {
       case 'setWatch':
         this.deps.observer?.setEnabled(message.enabled);
         break;
+      case 'openSettings':
+        void vscode.commands.executeCommand('workbench.action.openSettings', 'zaiAutocomplete');
+        break;
+      case 'openDiff':
+        void this.openDiff(message.path, message.content);
+        break;
+    }
+  }
+
+  /** A proposed file beside the real one: the proposal goes to a scratch file under global storage. */
+  private async openDiff(path: string, content: string): Promise<void> {
+    try {
+      const original = vscode.Uri.file(path);
+      const scratchDir = vscode.Uri.joinPath(this.deps.storageUri, 'diffs');
+      await vscode.workspace.fs.createDirectory(scratchDir);
+      const proposed = vscode.Uri.joinPath(
+        scratchDir,
+        `${nodePath.basename(path)}.${Date.now()}.proposed${nodePath.extname(path)}`
+      );
+      await vscode.workspace.fs.writeFile(proposed, Buffer.from(content, 'utf8'));
+      await vscode.commands.executeCommand(
+        'vscode.diff',
+        original,
+        proposed,
+        `${nodePath.basename(path)} (proposed)`,
+        { preview: true }
+      );
+    } catch (err) {
+      this.logError('could not open the diff', err);
+      this.post({ type: 'notice', message: 'Could not open the diff for that file.', level: 'error' });
     }
   }
 
@@ -430,6 +468,18 @@ export class ChatService {
       state.watch = observer.isEnabled();
       state.watching = observer.watching();
       state.offers = observer.offersList();
+    }
+    const active = vscode.window.activeTextEditor;
+    if (active) {
+      const errors = vscode.languages
+        .getDiagnostics(active.document.uri)
+        .filter((diagnostic) => diagnostic.severity === vscode.DiagnosticSeverity.Error).length;
+      state.activeFileDiagnostics = errors;
+      const range = active.selection;
+      state.selection =
+        range && !range.isEmpty
+          ? { path: active.document.uri.fsPath, label: selectionLabel(active) }
+          : null;
     }
     this.post({ type: 'state', state });
   }
@@ -921,6 +971,8 @@ export class ChatService {
       id: messageId,
       role: 'assistant',
       steps,
+      model: session.model,
+      mode: session.mode,
       createdAt: Date.now(),
     };
     if (usage.promptTokens !== undefined || usage.completionTokens !== undefined) {

@@ -72,6 +72,9 @@ export const chatStateSchema = z.object({
   watch: z.boolean().optional(),
   watching: z.number().int().optional(),
   offers: z.array(offerSchema).optional(),
+  /** For the composer and the empty state: problems in the active file, and its selection. */
+  activeFileDiagnostics: z.number().int().optional(),
+  selection: z.object({ path: z.string(), label: z.string() }).nullable().optional(),
 });
 export type ChatState = z.infer<typeof chatStateSchema>;
 
@@ -193,6 +196,10 @@ export const uiMessage = z.discriminatedUnion('type', [
     action: z.enum(['apply', 'dismiss', 'dismissAll']),
   }),
   z.object({ type: z.literal('setWatch'), enabled: z.boolean() }),
+  /** Opens the extension's settings page. */
+  z.object({ type: z.literal('openSettings') }),
+  /** Shows a proposed file against the real one in the diff editor. */
+  z.object({ type: z.literal('openDiff'), path: z.string(), content: z.string() }),
 ]);
 export type UiMessage = z.infer<typeof uiMessage>;
 
