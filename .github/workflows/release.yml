@@ -1,0 +1,56 @@
+name: release
+
+# A tag named v<version> (v0.3.0) packages the extension, attaches the vsix to a
+# GitHub Release, and publishes the same file to Open VSX when the OVSX_PAT
+# secret is set. Without the secret the release still happens; only the Open VSX
+# step is skipped.
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  OVSX_PAT: ${{ secrets.OVSX_PAT }}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Check the tag matches package.json
+        run: |
+          VERSION="v$(node -p "require('./package.json').version")"
+          if [ "$GITHUB_REF_NAME" != "$VERSION" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match package.json version $VERSION" >&2
+            exit 1
+          fi
+
+      - run: npm test
+
+      - run: npm run test:ui
+
+      - name: Package
+        run: npx vsce package
+
+      - name: GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: '*.vsix'
+          generate_release_notes: true
+
+      # ovsx takes one file; the shell expands the glob to the vsix vsce just wrote.
+      - name: Publish to Open VSX
+        if: env.OVSX_PAT != ''
+        run: npx --yes ovsx publish *.vsix -p "$OVSX_PAT"
