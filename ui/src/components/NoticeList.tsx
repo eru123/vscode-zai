@@ -37,7 +37,13 @@ function NoticeItem({ notice, onDismiss }: { notice: Notice; onDismiss: (id: num
     <div className={`notice ${notice.level}`} role={notice.level === 'error' ? 'alert' : 'status'}>
       <i className={`codicon ${ICONS[notice.level]}`} aria-hidden="true" />
       <span className="notice-message">{notice.message}</span>
-      <button type="button" className="icon-button" aria-label="Dismiss notification" onClick={() => onDismiss(notice.id)}>
+      <button
+        type="button"
+        className="icon-button"
+        aria-label="Dismiss notification"
+        title="Dismiss"
+        onClick={() => onDismiss(notice.id)}
+      >
         <i className="codicon codicon-close" aria-hidden="true" />
       </button>
     </div>

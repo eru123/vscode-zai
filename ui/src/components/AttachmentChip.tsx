@@ -53,7 +53,7 @@ export default function AttachmentChip({ attachment, onRemove }: AttachmentChipP
       )}
       <span className="chip-label">{label}</span>
       {onRemove && (
-        <button type="button" className="chip-remove" onClick={onRemove} aria-label={`Remove ${label}`}>
+        <button type="button" className="chip-remove" onClick={onRemove} aria-label={`Remove ${label}`} title={`Remove ${label}`}>
           <i className="codicon codicon-close" aria-hidden="true" />
         </button>
       )}

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import type { SessionSummary } from '../../../src/chat/session';
 import { formatRelativeTime } from '../lib/format';
+import Menu from './Menu';
 
 interface SessionHistoryProps {
   sessions: SessionSummary[];
@@ -13,6 +14,11 @@ interface SessionHistoryProps {
   onClose: () => void;
 }
 
+/**
+ * The history popover under the header's book icon: every saved chat with
+ * open, rename (double-click), export and delete (with a confirm step), and
+ * a row that starts a new chat. Arrow keys walk the list.
+ */
 export default function SessionHistory({
   sessions,
   currentId,
@@ -31,10 +37,13 @@ export default function SessionHistory({
 
   useEffect(() => () => window.clearTimeout(clickTimer.current), []);
 
-  const openLater = (id: string) => {
+  const openNow = (id: string) => {
+    // A double-click renames; wait a beat so the first click does not open and close the popover first.
     window.clearTimeout(clickTimer.current);
-    // Distinguish a single click from the double-click that starts a rename.
-    clickTimer.current = window.setTimeout(() => onOpen(id), 200);
+    clickTimer.current = window.setTimeout(() => {
+      onOpen(id);
+      onClose();
+    }, 200);
   };
 
   const startRename = (session: SessionSummary) => {
@@ -76,13 +85,13 @@ export default function SessionHistory({
   };
 
   return (
-    <aside className="history-drawer" aria-label="Chat history">
+    <Menu onClose={onClose} label="Chats" className="history-popover">
       <div className="history-header">
-        <button type="button" className="icon-button" aria-label="Close history" title="Close history" onClick={onClose}>
-          <i className="codicon codicon-close" aria-hidden="true" />
-        </button>
         <h2>Chats</h2>
-        <button type="button" className="text-button" onClick={onNew}>
+        <button type="button" className="text-button" onClick={() => {
+          onNew();
+          onClose();
+        }}>
           <i className="codicon codicon-add" aria-hidden="true" />
           New chat
         </button>
@@ -104,6 +113,8 @@ export default function SessionHistory({
                     event.preventDefault();
                     commitRename();
                   } else if (event.key === 'Escape') {
+                    // Escape cancels the rename rather than the whole popover.
+                    event.stopPropagation();
                     event.preventDefault();
                     cancelRename();
                   }
@@ -117,12 +128,11 @@ export default function SessionHistory({
                   data-session-item
                   aria-current={session.id === currentId ? 'true' : undefined}
                   title={session.title}
-                  onClick={() => openLater(session.id)}
+                  onClick={() => openNow(session.id)}
                   onDoubleClick={() => startRename(session)}
                 >
                   <span className="session-title">{session.title}</span>
                   <span className="session-meta">
-                    <span className="mode-badge">{session.mode}</span>
                     <span>{formatRelativeTime(session.updatedAt)}</span>
                   </span>
                 </button>
@@ -133,6 +143,7 @@ export default function SessionHistory({
                       type="button"
                       className="icon-button"
                       aria-label={`Confirm delete ${session.title}`}
+                      title="Delete"
                       onClick={() => {
                         onDelete(session.id);
                         setConfirmingId(null);
@@ -144,6 +155,7 @@ export default function SessionHistory({
                       type="button"
                       className="icon-button"
                       aria-label="Cancel delete"
+                      title="Cancel"
                       onClick={() => setConfirmingId(null)}
                     >
                       <i className="codicon codicon-close" aria-hidden="true" />
@@ -185,6 +197,6 @@ export default function SessionHistory({
           </div>
         ))}
       </div>
-    </aside>
+    </Menu>
   );
 }

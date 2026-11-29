@@ -50,16 +50,18 @@ npx vsce package
 
 Open the chat with the ZAI icon in the activity bar (the lightning bolt), or with **ZAI: Open Chat**. **ZAI: Open Chat in Editor** opens the same chat in an editor tab beside the current one; you can open several, and all of them show the same session.
 
+The header shows the chat's title as a dropdown of recent chats, and three buttons: new chat, history, and a **⋯** menu with the background reviewer's switch, **Re-index workspace**, and **Settings**. While the codebase index is crawling, a progress line under the header shows how far it is.
+
 ### Modes
 
 - **Ask** answers questions. The model only gets read-only tools: it can read files, search, and inspect, but it never edits and never runs a command. When a change is needed it shows the edit as a code block and tells you to switch.
 - **Agent** does the work. The model gets every tool: it reads before editing, applies edits, runs commands and tests, and commits when asked. Edits land without a confirmation step; the safeguards are the mode, the workspace boundary, the command denylist, and the undo stack (see "How the agent works").
 
-Switch with the Ask/Agent buttons above the message box or with `/mode ask|agent`. A new chat starts in the mode the previous one was in. In a restricted (untrusted) workspace, both modes are read-only and the chat shows a banner saying so.
+Switch with the Ask/Agent menu in the composer's toolbar or with `/mode ask|agent`. A new chat starts in the mode the previous one was in. In a restricted (untrusted) workspace, both modes are read-only and the chat shows a banner saying so.
 
 ### Streaming, thinking, tool cards
 
-Answers stream as the model writes them. With thinking on (the default in Agent mode, off in Ask) a collapsible **Thinking** block sits above the answer. Every tool call is a card with the tool name, a one-line summary, a status icon, and the files it touched as clickable links; expand it to see the input and the output, or the diff for an edit. While a turn runs, the send button becomes a stop button. The footer of an answer shows the tokens the turn used.
+Answers stream as the model writes them. A reply starts with a meta line, "ZAI · model · mode", and renders as plain text on the sidebar, without a bubble. With thinking on (the default in Agent mode, off in Ask) a collapsible **Thinking** block sits above the answer. Consecutive tool calls collapse into one row ("✓ Read 3 files, searched 1 symbol") that expands to a card per call with the tool name, a one-line summary, a status icon, and the files it touched as clickable links; expand a card to see the input and the output, or the diff for an edit. Code blocks are bordered cards with a copy button; when a block names a file, it also gets **Apply**, **View diff**, and **Reject**. While a turn runs, the send button becomes a stop button, and if you scroll up during a stream a **Jump to latest** button appears. The footer of an answer shows the tokens the turn used.
 
 ### Sessions
 
@@ -69,13 +71,13 @@ Long chats are compacted: the last four turns go to the model verbatim and the o
 
 ### Context chips
 
-Under the message box, three buttons attach context to the next message without typing a file reference:
+The composer's toolbar attaches context to the next message with three icon buttons:
 
-- **Add file** opens a file picker (files inside the workspace only) and attaches the file's content
-- **Selection** attaches the current selection in the active editor, or the line under the cursor when nothing is selected
-- **Diagnostics** attaches the problems the editor reports, for the whole workspace
+- **Attach file** opens a file picker (files inside the workspace only) and attaches the file's content
+- **Add image** attaches a screenshot or photo
+- **Add diagnostics** attaches the problems the editor reports, for the whole workspace
 
-The content is captured once (a file when you pick it, the selection and the problems when you send), so later turns see the same text. Files that match the secret patterns are refused.
+When the editor has a selection, a dashed **+ Selection** chip above the message box attaches it (or the line under the cursor when nothing is selected). Typing `@` in the message box opens the file picker. The content is captured once (a file when you pick it, the selection and the problems when you send), so later turns see the same text. Files that match the secret patterns are refused.
 
 Two more ways to point at code and one to show a picture:
 
@@ -210,13 +212,13 @@ What the index respects:
 
 Changing any of those settings rebuilds the index. On a 5,000-file monorepo the first crawl takes about seven seconds and some 260 MB of memory; search answers in around ten milliseconds.
 
-The snapshot is persisted as `lexicon.json` under the extension's global storage, loaded before the crawl so search works right after startup, and saved two seconds after a change. A file watcher keeps it current. The chip in the chat header shows the state (off, idle, indexing, ready with the file count, or error); click it when it says ready or error to rebuild. **ZAI: Rebuild Codebase Index** and `/index rebuild` do the same. The index starts when the chat is first shown.
+The snapshot is persisted as `lexicon.json` under the extension's global storage, loaded before the crawl so search works right after startup, and saved two seconds after a change. A file watcher keeps it current. While a crawl runs, the progress line under the header shows "Indexing workspace · N of M files"; once it is done, the footer under the composer says "Index ready". **Re-index workspace** in the **⋯** menu, **ZAI: Rebuild Codebase Index**, and `/index rebuild` crawl again. The index starts when the chat is first shown.
 
 Semantic search is experimental and off by default. It runs a local embedding model beside BM25 and fuses the two rankings, so paraphrased queries find code that keyword search misses; the model runtime is not bundled: install it in the extension folder with `npm install --no-save @huggingface/transformers onnxruntime-node`, turn `index.embeddings` on, and the first index downloads `index.embeddingModel` (about 23 MB, int8) into the extension's global storage. Nothing is sent anywhere; vectors are cached per chunk so only changed chunks re-embed. Measured on a 2013 desktop: about 4 files per second and a peak of 1.6 GB of memory while embedding, against a budget of 50 files per second and 300 MB, which is why it is opt-in. `node scripts/check-embed.mjs` prints the numbers for your machine. Until the runtime is present, or whenever the model fails to load, the index stays lexical and the output channel says so once.
 
 ## Background reviewer
 
-While you work, the extension watches what changes and offers help when it finds something worth offering. It is on by default; the **Watch** chip in the chat header turns it off, and **ZAI: Toggle Background Reviewer** does the same.
+While you work, the extension watches what changes and offers help when it finds something worth offering. It is on by default; **Watch mode** in the header's **⋯** menu turns it off, and **ZAI: Toggle Background Reviewer** does the same.
 
 - **On save**, and again once you have stopped editing a file for `observe.idleSeconds` (45), it takes what changed in that file (the git diff when the folder is a repository, otherwise the edits since it started watching), the file's problems, and asks `glm-5.3-flash` whether there is something concrete to say. An offer is one of: a **bug** it can point at in the diff, a small **improvement**, a missing **test**, or a strongly implied **next step**. It is told to stay quiet otherwise.
 - **New problems** in a file you just touched become an offer at once, with no model call.
@@ -281,7 +283,7 @@ The button sits in the view title rather than inside the input box because the i
 
 The Coding Plan's usage is read the way Z.AI's own console reads it: from the monitor API at the origin of `baseUrl`, with your key as the only authentication. Personal plans answer directly; a key whose account has no plan of its own is looked up among the user's team plans (up to three), and a team's windows are shown with the team's name. Both windows are read, the five-hour one and the weekly one, with the percentage used, the reset time, and the plan level where Z.AI gives them.
 
-It shows in two places: a status bar item on the right (`5h 62%`, with both windows and the reset times in the tooltip) and a chip in the chat header (`5h 62% · wk 40%`, yellow from 70%, red above 90%). Click either to read it again; **ZAI: Refresh Coding Plan Quota** does the same. A reading is reused for 50 seconds and the status bar refreshes every ten minutes. When the key is refused, the account has no plan, or Z.AI cannot be reached, the item says `quota unavailable` with the reason in the tooltip. The status bar item follows `showStatusBar`.
+It shows in two places: a status bar item on the right (`5h 62%`, with both windows and the reset times in the tooltip) and the usage meters under the composer (`5h` and `Week`, each a small bar with a percentage; amber from 75%, red above 90%). Click the meters to read it again; **ZAI: Refresh Coding Plan Quota** does the same. A reading is reused for 50 seconds and the status bar refreshes every ten minutes. When the key is refused, the account has no plan, or Z.AI cannot be reached, the item says `quota unavailable` with the reason in the tooltip. The status bar item follows `showStatusBar`.
 
 Z.AI publishes no API for this; the response shapes come from its own clients and can change without notice.
 
@@ -326,7 +328,7 @@ All settings live under `zaiAutocomplete`. The defaults work with a standard GLM
 | `chat.maxTokens` | `4096` | Upper bound on generated tokens per model call. |
 | `chat.timeoutMs` | `120000` | Abort a model call after this many milliseconds without a chunk. |
 
-The model picker in the chat header offers the three `models.*` values plus `glm-5.4`, `glm-5.3`, and `glm-5.3-flash`, and whatever the session already used. `/model <id>` takes any id.
+The model menu in the composer toolbar offers the three `models.*` values plus `glm-5.4`, `glm-5.3`, and `glm-5.3-flash`, and whatever the session already used. `/model <id>` takes any id.
 
 ### Agent
 
@@ -361,7 +363,7 @@ The model picker in the chat header offers the three `models.*` values plus `glm
 
 | Setting | Default | What it controls |
 | --- | --- | --- |
-| `observe.enabled` | `true` | Watch edits and make offers. The Watch chip toggles it. |
+| `observe.enabled` | `true` | Watch edits and make offers. The ⋯ menu's Watch mode row toggles it. |
 | `observe.onSave` | `true` | Review a file shortly after it is saved. |
 | `observe.idleSeconds` | `45` | Review a file once editing has paused this long. |
 | `observe.idleSweepMinutes` | `10` | Review the whole working-tree diff this often while idle. |

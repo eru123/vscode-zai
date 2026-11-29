@@ -4,8 +4,6 @@ import App from './App';
 import { acquireHost } from './host';
 import { watchHighlightTheme } from './lib/highlight';
 import './styles.css';
-import './markdown.css';
-import './tool.css';
 
 const host = acquireHost();
 watchHighlightTheme();

@@ -77,6 +77,40 @@ export function applyHighlightTheme(): void {
   }
 }
 
+/**
+ * Source as highlighted HTML for React to set with dangerouslySetInnerHTML.
+ * highlight.js escapes the code itself; an unknown language yields the
+ * escaped text so nothing is ever injected raw.
+ */
+export function highlightToHtml(code: string, language: string): string {
+  if (language && hljs.getLanguage(language)) {
+    try {
+      return hljs.highlight(code, { language, ignoreIllegals: true }).value;
+    } catch {
+      // Highlighting is cosmetic; fall through to escaped text.
+    }
+  }
+  return escapeHtml(code);
+}
+
+export function escapeHtml(text: string): string {
+  return text
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+export function languageKnown(language: string): boolean {
+  return Boolean(language) && Boolean(hljs.getLanguage(language));
+}
+
+/** Copies text to the clipboard, falling back to the execCommand path older webviews need. */
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  return copyText(text);
+}
+
 /** Watches theme changes on the webview body; returns an unsubscribe function. */
 export function watchHighlightTheme(): () => void {
   applyHighlightTheme();
@@ -110,55 +144,4 @@ async function copyText(text: string): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-/**
- * Decorates the code blocks of a rendered markdown tree: a language label,
- * a copy button, and syntax colors. Safe to call again as the HTML changes.
- */
-export function highlightCodeBlocks(root: HTMLElement, streaming = false): void {
-  root.querySelectorAll<HTMLPreElement>('pre').forEach((pre) => {
-    const code = pre.querySelector<HTMLElement>('code');
-    const match = code?.className.match(/language-([\w+#.-]+)/);
-    const language = match?.[1] ?? '';
-
-    if (code && !streaming && language && hljs.getLanguage(language) && code.dataset.highlighted !== 'yes') {
-      try {
-        hljs.highlightElement(code);
-      } catch {
-        // Highlighting is cosmetic; leave the plain text in place.
-      }
-    }
-
-    if (pre.querySelector('.code-header')) {
-      return;
-    }
-    const header = document.createElement('div');
-    header.className = 'code-header';
-    const label = document.createElement('span');
-    label.className = 'code-lang';
-    label.textContent = language || 'text';
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'code-copy';
-    button.setAttribute('aria-label', 'Copy code');
-    const icon = document.createElement('i');
-    icon.className = 'codicon codicon-copy';
-    icon.setAttribute('aria-hidden', 'true');
-    button.appendChild(icon);
-    button.addEventListener('click', () => {
-      void copyText(code?.textContent ?? '').then((copied) => {
-        button.classList.add('copied');
-        button.setAttribute('aria-label', copied ? 'Copied' : 'Copy failed');
-        icon.className = copied ? 'codicon codicon-check' : 'codicon codicon-close';
-        window.setTimeout(() => {
-          button.classList.remove('copied');
-          button.setAttribute('aria-label', 'Copy code');
-          icon.className = 'codicon codicon-copy';
-        }, 1500);
-      });
-    });
-    header.append(label, button);
-    pre.prepend(header);
-  });
 }

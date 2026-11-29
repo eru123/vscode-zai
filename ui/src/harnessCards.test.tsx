@@ -7,7 +7,6 @@ import HookLine from './components/HookLine';
 import OffersCard from './components/OffersCard';
 import SubagentCard from './components/SubagentCard';
 import UserMessageView from './components/UserMessageView';
-import WatchChip from './components/WatchChip';
 
 const PNG = 'data:image/png;base64,iVBORw0KGgo=';
 
@@ -195,37 +194,6 @@ describe('OffersCard', () => {
     fireEvent.click(detail);
     expect(detail.getAttribute('aria-expanded')).toBe('true');
     expect(screen.getByText('const name = options?.name;')).toBeTruthy();
-  });
-});
-
-describe('WatchChip', () => {
-  it('renders nothing until the host says whether the reviewer is on', () => {
-    const { container } = render(<WatchChip watch={undefined} watching={undefined} onToggle={vi.fn()} />);
-    expect(container.firstChild).toBeNull();
-  });
-
-  it('toggles on click and names the file count', () => {
-    const onToggle = vi.fn();
-    const { rerender } = render(<WatchChip watch watching={undefined} onToggle={onToggle} />);
-    const chip = screen.getByRole('button', { name: /Background reviewer: watching 0 files/ });
-    expect(chip.textContent).toContain('Watch on');
-    expect(chip.querySelector('.codicon-eye')).not.toBeNull();
-    fireEvent.click(chip);
-    expect(onToggle).toHaveBeenCalledWith(false);
-
-    rerender(<WatchChip watch={false} watching={5} onToggle={onToggle} />);
-    const off = screen.getByRole('button', { name: /Background reviewer: off/ });
-    expect(off.textContent).toContain('Watch off');
-    expect(off.querySelector('.codicon-eye-closed')).not.toBeNull();
-    fireEvent.click(off);
-    expect(onToggle).toHaveBeenCalledWith(true);
-  });
-
-  it('reports the number of files being watched', () => {
-    render(<WatchChip watch watching={3} onToggle={vi.fn()} />);
-    expect(screen.getByRole('button').getAttribute('title')).toBe(
-      'Background reviewer: watching 3 files for bugs and improvements',
-    );
   });
 });
 

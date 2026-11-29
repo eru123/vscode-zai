@@ -7,6 +7,7 @@ const ORIGIN: Record<'subagent' | 'system', { icon: string; label: string }> = {
   system: { icon: 'codicon-info', label: 'System' },
 };
 
+/** The user's turn: an origin label when it is not theirs, context chips, then the bubble. */
 export default function UserMessageView({ message }: { message: UserMessage }) {
   const origin = message.origin && message.origin !== 'user' ? ORIGIN[message.origin] : undefined;
   return (
@@ -17,14 +18,14 @@ export default function UserMessageView({ message }: { message: UserMessage }) {
           <span>{origin.label}</span>
         </div>
       )}
-      {message.text.length > 0 && <div className="user-bubble">{message.text}</div>}
       {message.attachments.length > 0 && (
-        <div className="message-attachments">
+        <div className="message-attachments" aria-label="Attached context">
           {message.attachments.map((attachment, index) => (
             <AttachmentChip key={`${attachment.kind}-${attachment.label}-${index}`} attachment={attachment} />
           ))}
         </div>
       )}
+      {message.text.length > 0 && <div className="user-bubble">{message.text}</div>}
     </article>
   );
 }

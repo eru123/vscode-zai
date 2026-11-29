@@ -2,11 +2,14 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'r
 import type { UiMessage } from '../../src/chat/protocol';
 import type { AttachmentRef } from '../../src/chat/types';
 import type { Host } from './host';
-import { chatReducer, initialStore, isBusy, visibleMessages, visibleSubagents } from './store';
+import { basename } from './lib/format';
+import { chatReducer, initialStore, isBusy, visibleMessages, visibleSubagents, type MenuKind } from './store';
 import Composer from './components/Composer';
 import ConfirmCard from './components/ConfirmCard';
+import Footer from './components/Footer';
 import Header from './components/Header';
 import HookLine from './components/HookLine';
+import IndexingBar from './components/IndexingBar';
 import MessageList from './components/MessageList';
 import NoticeList from './components/NoticeList';
 import OffersCard from './components/OffersCard';
@@ -18,7 +21,6 @@ import SubagentCard from './components/SubagentCard';
 export default function App({ host }: { host: Host }) {
   const [store, dispatch] = useReducer(chatReducer, initialStore);
   const [draft, setDraft] = useState('');
-  const [historyOpen, setHistoryOpen] = useState(false);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const snapshot = store.snapshot;
 
@@ -42,6 +44,7 @@ export default function App({ host }: { host: Host }) {
     send({ type: 'newSession' });
     setDraft('');
     dispatch({ type: 'clearAttachments' });
+    dispatch({ type: 'openMenu', menu: null });
   }, [send]);
 
   const openFile = useCallback(
@@ -94,6 +97,45 @@ export default function App({ host }: { host: Host }) {
     [send],
   );
 
+  const openMenu = store.ui.openMenu;
+
+  const handleToggleMenu = useCallback(
+    (menu: MenuKind) => dispatch({ type: 'openMenu', menu: openMenu === menu ? null : menu }),
+    [openMenu],
+  );
+  const closeMenus = useCallback(() => dispatch({ type: 'openMenu', menu: null }), []);
+
+  /** Apply a fenced proposal as a new Agent turn that names the file and carries its current contents. */
+  const handleApplyCode = useCallback(
+    (path: string, code: string, language: string) => {
+      send({ type: 'setMode', mode: 'agent' });
+      send({
+        type: 'send',
+        text: `Apply this change to ${path}:\n\n\`\`\`${language}\n${code}\n\`\`\``,
+        attachments: [{ kind: 'file', label: basename(path), path }],
+      });
+    },
+    [send],
+  );
+
+  const handleViewDiff = useCallback(
+    (path: string, content: string) => {
+      send({ type: 'openDiff', path, content });
+    },
+    [send],
+  );
+
+  /** A suggestion fills the composer and goes out at once, with the context it promised. */
+  const handleSuggestion = useCallback(
+    (prompt: string, attachments: AttachmentRef[]) => {
+      setDraft(prompt);
+      handleSend(prompt, attachments);
+      setDraft('');
+      composerRef.current?.focus();
+    },
+    [handleSend],
+  );
+
   const busy = isBusy(store);
   const messages = useMemo(() => visibleMessages(store), [store]);
   const subagents = useMemo(() => visibleSubagents(store), [store]);
@@ -106,53 +148,49 @@ export default function App({ host }: { host: Host }) {
     store.plan !== null ||
     store.questions.length > 0 ||
     store.confirms.length > 0;
+  const jumpedUp = store.ui.jumpedUp;
 
   return (
     <div className="app">
       <Header
-        mode={snapshot?.mode ?? 'ask'}
-        model={snapshot?.model ?? ''}
-        models={snapshot?.models ?? []}
-        quota={store.quota}
-        index={store.index}
+        title={snapshot?.session.title ?? 'ZAI'}
+        empty={messages.length === 0}
+        sessions={snapshot?.sessions ?? []}
+        currentId={snapshot?.session.id}
+        openMenu={openMenu}
+        onToggleMenu={handleToggleMenu}
+        onCloseMenus={closeMenus}
+        onOpenSession={(id) => send({ type: 'openSession', id })}
+        onNewSession={handleNewSession}
         watch={store.watch}
         watching={store.watching}
-        historyOpen={historyOpen}
-        onToggleHistory={() => setHistoryOpen((open) => !open)}
-        onMode={(mode) => send({ type: 'setMode', mode })}
-        onModel={(model) => send({ type: 'setModel', model })}
-        onRefreshQuota={() => send({ type: 'refreshQuota' })}
-        onRebuildIndex={() => send({ type: 'rebuildIndex' })}
         onToggleWatch={handleSetWatch}
+        onRebuildIndex={() => send({ type: 'rebuildIndex' })}
+        onOpenSettings={() => send({ type: 'openSettings' })}
       />
+      <IndexingBar index={store.index} />
       {snapshot && !snapshot.trusted && (
         <div className="banner" role="alert">
           <i className="codicon codicon-warning" aria-hidden="true" />
           <span>
-            This workspace is restricted, so the assistant can only read files. Enable Workspace Trust to
-            allow edits and commands.
+            This workspace is restricted, so the assistant can only read files. Enable Workspace Trust to allow edits
+            and commands.
           </span>
         </div>
       )}
+      {openMenu === 'history' && (
+        <SessionHistory
+          sessions={snapshot?.sessions ?? []}
+          currentId={snapshot?.session.id}
+          onOpen={(id) => send({ type: 'openSession', id })}
+          onDelete={(id) => send({ type: 'deleteSession', id })}
+          onRename={(id, title) => send({ type: 'renameSession', id, title })}
+          onExport={(id) => send({ type: 'exportSession', id })}
+          onNew={handleNewSession}
+          onClose={closeMenus}
+        />
+      )}
       <div className="app-body">
-        {historyOpen && (
-          <SessionHistory
-            sessions={snapshot?.sessions ?? []}
-            currentId={snapshot?.session.id}
-            onOpen={(id) => {
-              send({ type: 'openSession', id });
-              setHistoryOpen(false);
-            }}
-            onDelete={(id) => send({ type: 'deleteSession', id })}
-            onRename={(id, title) => send({ type: 'renameSession', id, title })}
-            onExport={(id) => send({ type: 'exportSession', id })}
-            onNew={() => {
-              handleNewSession();
-              setHistoryOpen(false);
-            }}
-            onClose={() => setHistoryOpen(false)}
-          />
-        )}
         <main className="chat-column">
           <NoticeList notices={store.notices} onDismiss={dismissNotice} />
           <MessageList
@@ -161,14 +199,23 @@ export default function App({ host }: { host: Host }) {
             liveStreaming={liveStreaming}
             loading={!snapshot}
             apiKeySet={snapshot?.apiKeySet ?? true}
+            sessionMode={snapshot?.session.mode}
+            sessionModel={snapshot?.session.model}
             changesByMessage={store.changesByMessage}
             undoPending={store.undoPending}
+            jumpedUp={jumpedUp}
+            dismissedFooters={store.ui.dismissedFooters}
+            sessions={snapshot?.sessions ?? []}
+            diagnostics={snapshot?.activeFileDiagnostics ?? 0}
+            selection={snapshot?.selection ?? null}
             onUndoTurn={handleUndoTurn}
             onOpenFile={openFile}
-            onPickSuggestion={(text) => {
-              setDraft(text);
-              composerRef.current?.focus();
-            }}
+            onJumpedUpChange={(value) => dispatch({ type: 'setJumpedUp', value })}
+            onDismissFooter={(key) => dispatch({ type: 'dismissFooter', key })}
+            onApplyCode={handleApplyCode}
+            onViewDiff={handleViewDiff}
+            onSuggestion={handleSuggestion}
+            onOpenSession={(id) => send({ type: 'openSession', id })}
             onRequestApiKey={() => send({ type: 'requestApiKey' })}
           />
           {pendingOpen && (
@@ -207,6 +254,24 @@ export default function App({ host }: { host: Host }) {
             customCommands={snapshot?.customCommands ?? []}
             inputRef={composerRef}
             disabled={!snapshot}
+            mode={snapshot?.mode ?? 'ask'}
+            model={snapshot?.model ?? ''}
+            models={snapshot?.models ?? []}
+            onMode={(mode) => send({ type: 'setMode', mode })}
+            onModel={(model) => send({ type: 'setModel', model })}
+            openMenu={openMenu}
+            onToggleMenu={handleToggleMenu}
+            onCloseMenus={closeMenus}
+            selectionAvailable={snapshot?.selection != null}
+            footer={
+              <Footer
+                quota={store.quota}
+                indexReady={store.index?.state === 'ready'}
+                composerEmpty={draft.trim().length === 0}
+                turnActive={busy}
+                onRefresh={() => send({ type: 'refreshQuota' })}
+              />
+            }
           />
         </main>
       </div>

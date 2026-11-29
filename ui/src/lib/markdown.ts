@@ -1,5 +1,6 @@
 import DOMPurify from 'dompurify';
-import { marked } from 'marked';
+import { marked, Renderer } from 'marked';
+import { parseFenceInfo } from './format';
 
 marked.setOptions({ gfm: true, breaks: true });
 
@@ -20,14 +21,45 @@ function escapeHtml(text: string): string {
     .replaceAll("'", '&#39;');
 }
 
-/** Markdown to sanitized HTML. Everything the model writes is untrusted. */
-export function renderMarkdown(source: string): string {
+/** One fenced code block lifted out of the rendered HTML, to be drawn as a React card. */
+export interface FenceBlock {
+  code: string;
+  language: string;
+  path: string | undefined;
+}
+
+export interface RenderOptions {
+  /** When given, fenced blocks are collected here and replaced by placeholders in the HTML. */
+  fences?: FenceBlock[];
+  /** True while tokens still arrive; the caller decides when to highlight. */
+  streaming?: boolean;
+}
+
+const PLACEHOLDER = /<div data-zai-code="(\d+)"><\/div>/g;
+
+/**
+ * Markdown to sanitized HTML. Everything the model writes is untrusted.
+ * Fenced code blocks become `<div data-zai-code="N"></div>` placeholders (N
+ * indexes into `options.fences`) so React can draw them as CodeBlock cards.
+ */
+export function renderMarkdown(source: string, options: RenderOptions = {}): string {
   if (!source.trim()) {
     return '';
   }
+  const fences = options.fences;
   let raw: string;
   try {
-    raw = marked.parse(source, { async: false, gfm: true, breaks: true });
+    if (fences) {
+      const renderer = new Renderer();
+      renderer.code = ({ text, lang }) => {
+        const info = parseFenceInfo(lang);
+        fences.push({ code: text.replace(/\n$/, ''), language: info.language, path: info.path });
+        return `<div data-zai-code="${fences.length - 1}"></div>`;
+      };
+      raw = marked.parse(source, { async: false, gfm: true, breaks: true, renderer });
+    } else {
+      raw = marked.parse(source, { async: false, gfm: true, breaks: true });
+    }
   } catch {
     raw = `<p>${escapeHtml(source)}</p>`;
   }
@@ -35,4 +67,28 @@ export function renderMarkdown(source: string): string {
     USE_PROFILES: { html: true },
     FORBID_TAGS: ['style', 'form', 'input', 'iframe', 'object', 'embed'],
   });
+}
+
+export interface SplitResult {
+  /** HTML strings and placeholder indexes, in document order. */
+  segments: Array<string | number>;
+  fences: FenceBlock[];
+}
+
+/** Cuts the sanitized HTML at its code placeholders. */
+export function splitCodeBlocks(html: string, fences: FenceBlock[] = []): SplitResult {
+  const segments: Array<string | number> = [];
+  let last = 0;
+  for (const match of html.matchAll(PLACEHOLDER)) {
+    const start = match.index ?? 0;
+    if (start > last) {
+      segments.push(html.slice(last, start));
+    }
+    segments.push(Number(match[1]));
+    last = start + match[0].length;
+  }
+  if (last < html.length) {
+    segments.push(html.slice(last));
+  }
+  return { segments, fences };
 }

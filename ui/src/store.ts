@@ -62,9 +62,25 @@ export interface ConfirmRequest {
   message: string;
 }
 
+/** Every menu or popover the webview can show; only one is open at a time. */
+export type MenuKind = 'chats' | 'history' | 'more' | 'mode' | 'model';
+
+/** Purely local view state: nothing here is ever sent to the host. */
+export interface UiState {
+  /** The open menu, if any. */
+  openMenu: MenuKind | null;
+  /** True once the user scrolled away from the bottom during a stream. */
+  jumpedUp: boolean;
+  /** Code-block footers (Apply / View diff / Reject) the user rejected, by key. */
+  dismissedFooters: string[];
+}
+
+export const initialUi: UiState = { openMenu: null, jumpedUp: false, dismissedFooters: [] };
+
 export interface ChatStoreState {
   /** The last authoritative snapshot from the host. */
   snapshot: ChatState | null;
+  ui: UiState;
   live: LiveTurn | null;
   /** User messages that arrived before any snapshot did. */
   pendingUsers: UserMessage[];
@@ -111,10 +127,17 @@ export type ChatAction =
   /** The local half of acting on an offer; the host gets the `offerAct` message from the caller. */
   | { type: 'offerAct'; id?: string; action: 'apply' | 'dismiss' | 'dismissAll' }
   /** Flips the chip at once; `watchStatus` confirms or corrects it. The caller sends `setWatch`. */
-  | { type: 'setWatch'; enabled: boolean };
+  | { type: 'setWatch'; enabled: boolean }
+  /** Opens a menu and closes any other; null closes all. */
+  | { type: 'openMenu'; menu: MenuKind | null }
+  /** Whether the user is still within reach of the latest message. */
+  | { type: 'setJumpedUp'; value: boolean }
+  /** Hides the Apply / View diff / Reject footer of one code block for good. */
+  | { type: 'dismissFooter'; key: string };
 
 export const initialStore: ChatStoreState = {
   snapshot: null,
+  ui: initialUi,
   live: null,
   pendingUsers: [],
   questions: [],
@@ -353,11 +376,24 @@ export function chatReducer(state: ChatStoreState, action: ChatAction): ChatStor
     }
     case 'setWatch':
       return state.watch === action.enabled ? state : { ...state, watch: action.enabled };
+    case 'openMenu':
+      return state.ui.openMenu === action.menu ? state : { ...state, ui: { ...state.ui, openMenu: action.menu } };
+    case 'setJumpedUp':
+      return state.ui.jumpedUp === action.value ? state : { ...state, ui: { ...state.ui, jumpedUp: action.value } };
+    case 'dismissFooter':
+      return state.ui.dismissedFooters.includes(action.key)
+        ? state
+        : { ...state, ui: { ...state.ui, dismissedFooters: [...state.ui.dismissedFooters, action.key] } };
     case 'host':
       return reduceHostMessage(state, action.message);
     default:
       return state;
   }
+}
+
+/** The footer key of a fenced code block: its path (or language) and its index among the reply's fences. */
+export function footerKey(path: string, index: number): string {
+  return `${path}#${index}`;
 }
 
 function reduceHostMessage(state: ChatStoreState, message: HostMessage): ChatStoreState {
@@ -406,7 +442,9 @@ function reduceHostMessage(state: ChatStoreState, message: HostMessage): ChatSto
         ...(snapshot.offers !== undefined ? { offers: snapshot.offers } : {}),
         ...(snapshot.watch !== undefined ? { watch: snapshot.watch } : {}),
         ...(snapshot.watching !== undefined ? { watching: snapshot.watching } : {}),
-        ...(sessionChanged ? { subagents: {}, subagentOrder: [], hooks: [] } : {}),
+        ...(sessionChanged
+          ? { subagents: {}, subagentOrder: [], hooks: [], ui: { ...state.ui, openMenu: null, jumpedUp: false } }
+          : {}),
       };
     }
     case 'turnStart': {
@@ -439,6 +477,8 @@ function reduceHostMessage(state: ChatStoreState, message: HostMessage): ChatSto
         subagents: {},
         subagentOrder: [],
         hooks: [],
+        // The user just sent something: follow the reply down, and tuck the menus away.
+        ui: { ...state.ui, openMenu: null, jumpedUp: false },
       };
     }
     case 'assistantStart': {

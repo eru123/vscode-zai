@@ -6,6 +6,7 @@ Breaking: `engines.vscode` is now `^1.95.0` (it was `^1.84.0`).
 
 ### Chat
 
+- Redesigned webview on VS Code theme variables: a header with the chat title as a dropdown and new/history/⋯ menus, an indexing progress line, right-aligned user bubbles with context chips, full-width replies with a "ZAI · model · mode" meta line, tool steps grouped into one collapsible row, code-block cards with Apply / View diff / Reject, an empty state with suggestions and recent chats, a single-card composer with mode and model menus and send/stop states, and usage meters in the footer
 - Chat in the sidebar (ZAI activity bar icon) and in editor tabs (`ZAI: Open Chat`, `ZAI: Open Chat in Editor`), all showing the same session
 - Ask mode with read-only tools and Agent mode with edits and commands; `/mode` and the header buttons switch between them
 - Streaming answers, a collapsible thinking block, tool cards with file links and diffs, and a stop button

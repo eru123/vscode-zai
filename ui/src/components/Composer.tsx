@@ -6,10 +6,15 @@ import {
   type ChangeEvent,
   type ClipboardEvent,
   type KeyboardEvent,
+  type ReactNode,
   type RefObject,
 } from 'react';
+import type { ChatMode } from '../../../src/chat/session';
 import type { AttachmentRef } from '../../../src/chat/types';
+import type { MenuKind } from '../store';
 import AttachmentChip from './AttachmentChip';
+import ModeMenu from './ModeMenu';
+import ModelMenu from './ModelMenu';
 
 export interface SlashCommand {
   name: string;
@@ -27,6 +32,8 @@ const BUILTIN_COMMANDS: SlashCommand[] = [
   { name: 'model', description: 'Switch model: /model <id>' },
   { name: 'mode', description: 'Switch mode: /mode ask|agent' },
 ];
+
+const MODE_LABEL: Record<ChatMode, string> = { ask: 'Ask', agent: 'Agent' };
 
 /** Image types the composer accepts, by paste or by the file picker. */
 const IMAGE_MIME_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
@@ -55,6 +62,11 @@ function imageAttachment(name: string, dataUrl: string): AttachmentRef {
   return { kind: 'file', label: name, content: dataUrl };
 }
 
+/** True when the text ends in an "@" that starts a word: the file-picker trigger. */
+export function endsWithMention(value: string): boolean {
+  return /(^|\s)@$/.test(value);
+}
+
 interface ComposerProps {
   value: string;
   onChange: (value: string) => void;
@@ -69,6 +81,19 @@ interface ComposerProps {
   customCommands: string[];
   inputRef?: RefObject<HTMLTextAreaElement | null>;
   disabled?: boolean;
+  mode: ChatMode;
+  model: string;
+  models: string[];
+  onMode: (mode: ChatMode) => void;
+  onModel: (model: string) => void;
+  /** The open menu, shared with the header so only one shows at a time. */
+  openMenu: MenuKind | null;
+  onToggleMenu: (menu: MenuKind) => void;
+  onCloseMenus: () => void;
+  /** The editor has a selection, so the dashed "+ Selection" chip is offered. */
+  selectionAvailable?: boolean;
+  /** The usage meters and hint drawn under the card. */
+  footer?: ReactNode;
 }
 
 export default function Composer({
@@ -85,6 +110,16 @@ export default function Composer({
   customCommands,
   inputRef,
   disabled = false,
+  mode,
+  model,
+  models,
+  onMode,
+  onModel,
+  openMenu,
+  onToggleMenu,
+  onCloseMenus,
+  selectionAvailable = false,
+  footer,
 }: ComposerProps) {
   const localRef = useRef<HTMLTextAreaElement>(null);
   const textareaRef = inputRef ?? localRef;
@@ -115,12 +150,15 @@ export default function Composer({
     if (!element) {
       return;
     }
+    // Grow with the text; CSS caps the height at ten rows and turns on scrolling.
     element.style.height = '0px';
-    element.style.height = `${Math.min(element.scrollHeight, 180)}px`;
+    element.style.height = `${element.scrollHeight}px`;
   }, [value, textareaRef]);
 
   const hasSelection = attachments.some((attachment) => attachment.kind === 'selection');
   const hasDiagnostics = attachments.some((attachment) => attachment.kind === 'diagnostics');
+  const canSend = value.trim().length > 0 || attachments.length > 0;
+  const hasContext = attachments.length > 0 || (selectionAvailable && !hasSelection);
 
   const submit = () => {
     const text = value.trim();
@@ -191,6 +229,17 @@ export default function Composer({
     void addImageFiles(files);
   };
 
+  const handleChange = (event: ChangeEvent<HTMLTextAreaElement>) => {
+    const next = event.target.value;
+    // "@" opening a word asks for a file instead of staying in the text.
+    if (endsWithMention(next)) {
+      onChange(next.slice(0, -1));
+      onPickFile();
+      return;
+    }
+    onChange(next);
+  };
+
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key === 'Escape' && popupOpen) {
       event.preventDefault();
@@ -222,125 +271,166 @@ export default function Composer({
   };
 
   const activeCommand = filtered[highlighted] ?? filtered[0];
+  const modeOpen = openMenu === 'mode';
+  const modelOpen = openMenu === 'model';
 
   return (
     <div className="composer">
-      {attachments.length > 0 && (
-        <div className="composer-chips" aria-label="Attachments">
-          {attachments.map((attachment, index) => (
-            <AttachmentChip
-              key={`${attachment.kind}-${attachment.label}-${index}`}
-              attachment={attachment}
-              onRemove={() => onRemoveAttachment(index)}
-            />
-          ))}
-        </div>
-      )}
-      <div className="composer-input-wrap">
-        {popupOpen && (
-          <div className="slash-popup" role="listbox" id="slash-commands" aria-label="Slash commands">
-            {filtered.map((command, index) => (
-              <button
-                key={command.name}
-                id={`slash-${command.name}`}
-                type="button"
-                role="option"
-                aria-selected={index === highlighted}
-                className="slash-option"
-                onMouseEnter={() => setHighlighted(index)}
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={() => choose(command)}
-              >
-                <span className="slash-name">/{command.name}</span>
-                <span className="slash-desc">{command.description}</span>
-              </button>
+      <div className="composer-card">
+        {hasContext && (
+          <div className="composer-chips" aria-label="Attachments">
+            {attachments.map((attachment, index) => (
+              <AttachmentChip
+                key={`${attachment.kind}-${attachment.label}-${index}`}
+                attachment={attachment}
+                onRemove={() => onRemoveAttachment(index)}
+              />
             ))}
+            {selectionAvailable && !hasSelection && (
+              <button
+                type="button"
+                className="composer-chip composer-chip-add"
+                aria-label="Add selection"
+                title="Attach the current selection"
+                onClick={() => onAddAttachment({ kind: 'selection', label: 'Selection' })}
+              >
+                <i className="codicon codicon-selection" aria-hidden="true" />
+                <span className="chip-label">+ Selection</span>
+              </button>
+            )}
           </div>
         )}
-        <textarea
-          ref={textareaRef}
-          className="composer-input"
-          value={value}
-          rows={1}
-          placeholder="Ask ZAI anything…"
-          aria-label="Message ZAI"
-          aria-expanded={popupOpen}
-          aria-controls={popupOpen ? 'slash-commands' : undefined}
-          aria-activedescendant={popupOpen && activeCommand ? `slash-${activeCommand.name}` : undefined}
-          disabled={disabled}
-          onChange={(event) => onChange(event.target.value)}
-          onKeyDown={handleKeyDown}
-          onPaste={handlePaste}
-        />
+        <div className="composer-input-wrap">
+          {popupOpen && (
+            <div className="slash-popup" role="listbox" id="slash-commands" aria-label="Slash commands">
+              {filtered.map((command, index) => (
+                <button
+                  key={command.name}
+                  id={`slash-${command.name}`}
+                  type="button"
+                  role="option"
+                  aria-selected={index === highlighted}
+                  className="slash-option"
+                  onMouseEnter={() => setHighlighted(index)}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => choose(command)}
+                >
+                  <span className="slash-name">/{command.name}</span>
+                  <span className="slash-desc">{command.description}</span>
+                </button>
+              ))}
+            </div>
+          )}
+          <textarea
+            ref={textareaRef}
+            className="composer-input"
+            value={value}
+            rows={2}
+            placeholder="Ask, or type @ to add context"
+            aria-label="Message ZAI"
+            aria-expanded={popupOpen}
+            aria-controls={popupOpen ? 'slash-commands' : undefined}
+            aria-activedescendant={popupOpen && activeCommand ? `slash-${activeCommand.name}` : undefined}
+            disabled={disabled}
+            onChange={handleChange}
+            onKeyDown={handleKeyDown}
+            onPaste={handlePaste}
+          />
+        </div>
+        <div className="composer-toolbar">
+          <div className="composer-tools">
+            <button
+              type="button"
+              className="icon-button composer-tool"
+              onClick={onPickFile}
+              aria-label="Add file"
+              title="Add file"
+              disabled={disabled}
+            >
+              <i className="codicon codicon-attach" aria-hidden="true" />
+            </button>
+            <input
+              ref={imageInputRef}
+              type="file"
+              accept={IMAGE_ACCEPT}
+              multiple
+              hidden
+              onChange={handleImagesPicked}
+              aria-label="Image files"
+            />
+            <button
+              type="button"
+              className="icon-button composer-tool"
+              onClick={() => imageInputRef.current?.click()}
+              aria-label="Add image"
+              title="Add image, or paste a screenshot into the message"
+              disabled={disabled}
+            >
+              <i className="codicon codicon-file-media" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className={`icon-button composer-tool${hasDiagnostics ? ' pressed' : ''}`}
+              aria-pressed={hasDiagnostics}
+              aria-label="Attach current diagnostics"
+              title="Attach current diagnostics"
+              onClick={() => toggle({ kind: 'diagnostics', label: 'Problems' }, hasDiagnostics)}
+              disabled={disabled}
+            >
+              <i className="codicon codicon-warning" aria-hidden="true" />
+            </button>
+          </div>
+          <div className="composer-pickers">
+            <div className="composer-menu-wrap">
+              <button
+                type="button"
+                className="mode-button"
+                aria-label={`Mode: ${MODE_LABEL[mode]}`}
+                aria-haspopup="menu"
+                aria-expanded={modeOpen}
+                title="Switch mode"
+                onClick={() => onToggleMenu('mode')}
+              >
+                {MODE_LABEL[mode]}
+                <i className="codicon codicon-chevron-down" aria-hidden="true" />
+              </button>
+              {modeOpen && (
+                <ModeMenu
+                  mode={mode}
+                  onSelect={onMode}
+                  onClose={onCloseMenus}
+                />
+              )}
+            </div>
+            <div className="composer-menu-wrap">
+              <button
+                type="button"
+                className="model-button"
+                aria-label={`Model: ${model}`}
+                aria-haspopup="menu"
+                aria-expanded={modelOpen}
+                title={`Model: ${model}`}
+                onClick={() => onToggleMenu('model')}
+              >
+                <span className="model-label">{model}</span>
+                <i className="codicon codicon-chevron-down" aria-hidden="true" />
+              </button>
+              {modelOpen && <ModelMenu model={model} models={models} onSelect={onModel} onClose={onCloseMenus} />}
+            </div>
+            <button
+              type="button"
+              className={`send-button${busy ? ' stop' : canSend ? '' : ' idle'}`}
+              aria-label={busy ? 'Stop generating' : 'Send message'}
+              title={busy ? 'Stop generating' : 'Send message'}
+              onClick={busy ? onStop : submit}
+              disabled={disabled || (!busy && !canSend)}
+            >
+              <i className={`codicon ${busy ? 'codicon-debug-stop' : 'codicon-arrow-up'}`} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
       </div>
-      <div className="composer-actions">
-        <button
-          type="button"
-          className="composer-action"
-          onClick={onPickFile}
-          aria-label="Add file"
-          title="Add file"
-          disabled={disabled}
-        >
-          <i className="codicon codicon-new-file" aria-hidden="true" />
-          <span className="composer-action-label">Add file</span>
-        </button>
-        <input
-          ref={imageInputRef}
-          type="file"
-          accept={IMAGE_ACCEPT}
-          multiple
-          hidden
-          onChange={handleImagesPicked}
-          aria-label="Image files"
-        />
-        <button
-          type="button"
-          className="composer-action"
-          onClick={() => imageInputRef.current?.click()}
-          aria-label="Add image"
-          title="Add image, or paste a screenshot into the message"
-          disabled={disabled}
-        >
-          <i className="codicon codicon-device-camera" aria-hidden="true" />
-          <span className="composer-action-label">Add image</span>
-        </button>
-        <button
-          type="button"
-          className="composer-toggle"
-          aria-pressed={hasSelection}
-          aria-label="Attach current selection"
-          title="Attach current selection"
-          onClick={() => toggle({ kind: 'selection', label: 'Selection' }, hasSelection)}
-          disabled={disabled}
-        >
-          <i className="codicon codicon-selection" aria-hidden="true" />
-          <span className="composer-action-label">Selection</span>
-        </button>
-        <button
-          type="button"
-          className="composer-toggle"
-          aria-pressed={hasDiagnostics}
-          aria-label="Attach current diagnostics"
-          title="Attach current diagnostics"
-          onClick={() => toggle({ kind: 'diagnostics', label: 'Problems' }, hasDiagnostics)}
-          disabled={disabled}
-        >
-          <i className="codicon codicon-warning" aria-hidden="true" />
-          <span className="composer-action-label">Diagnostics</span>
-        </button>
-        <span className="composer-hint">Enter to send · Shift+Enter for newline</span>
-        <button
-          type="button"
-          className={`send-button${busy ? ' stop' : ''}`}
-          aria-label={busy ? 'Stop generating' : 'Send message'}
-          title={busy ? 'Stop generating' : 'Send message'}
-          onClick={busy ? onStop : submit}
-          disabled={disabled || (!busy && value.trim().length === 0 && attachments.length === 0)}
-        >
-          <i className={`codicon ${busy ? 'codicon-debug-stop' : 'codicon-send'}`} aria-hidden="true" />
-        </button>
-      </div>
+      {footer}
     </div>
   );
 }

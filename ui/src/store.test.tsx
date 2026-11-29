@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ChatState, Offer, SubagentEvent } from '../../src/chat/protocol';
-import { MAX_HOOKS, chatReducer, initialStore, isBusy, isUndoPending, visibleMessages, visibleSubagents } from './store';
+import { MAX_HOOKS, chatReducer, footerKey, initialStore, isBusy, isUndoPending, visibleMessages, visibleSubagents } from './store';
 
 const baseState: ChatState = {
   session: {
@@ -552,5 +552,55 @@ describe('sub-agents, hooks and the background observer', () => {
     state = chatReducer(state, { type: 'host', message: { type: 'state', state: { ...baseState, watch: true, watching: 7 } } });
     expect(state.watch).toBe(true);
     expect(state.watching).toBe(7);
+  });
+});
+
+describe('view state', () => {
+  it('keeps one menu open at a time and starts with none', () => {
+    expect(initialStore.ui).toEqual({ openMenu: null, jumpedUp: false, dismissedFooters: [] });
+    let state = chatReducer(initialStore, { type: 'openMenu', menu: 'chats' });
+    expect(state.ui.openMenu).toBe('chats');
+    state = chatReducer(state, { type: 'openMenu', menu: 'model' });
+    expect(state.ui.openMenu).toBe('model');
+    state = chatReducer(state, { type: 'openMenu', menu: null });
+    expect(state.ui.openMenu).toBeNull();
+  });
+
+  it('tracks whether the user scrolled away from the latest message', () => {
+    let state = chatReducer(initialStore, { type: 'setJumpedUp', value: true });
+    expect(state.ui.jumpedUp).toBe(true);
+    state = chatReducer(state, { type: 'setJumpedUp', value: true });
+    expect(state.ui.jumpedUp).toBe(true);
+    state = chatReducer(state, { type: 'setJumpedUp', value: false });
+    expect(state.ui.jumpedUp).toBe(false);
+  });
+
+  it('remembers rejected code footers once per key', () => {
+    const key = footerKey('src/a.ts', 0);
+    expect(key).toBe('src/a.ts#0');
+    let state = chatReducer(initialStore, { type: 'dismissFooter', key });
+    state = chatReducer(state, { type: 'dismissFooter', key });
+    state = chatReducer(state, { type: 'dismissFooter', key: 'src/a.ts#1' });
+    expect(state.ui.dismissedFooters).toEqual(['src/a.ts#0', 'src/a.ts#1']);
+  });
+
+  it('closes menus and follows the reply when a turn starts, and when another chat opens', () => {
+    let state = chatReducer(initialStore, { type: 'host', message: { type: 'state', state: baseState } });
+    state = chatReducer(state, { type: 'openMenu', menu: 'more' });
+    state = chatReducer(state, { type: 'setJumpedUp', value: true });
+    state = chatReducer(state, { type: 'host', message: { type: 'turnStart', message: userMessage('u1', 'go') } });
+    expect(state.ui).toEqual({ openMenu: null, jumpedUp: false, dismissedFooters: [] });
+
+    state = chatReducer(state, { type: 'openMenu', menu: 'history' });
+    state = chatReducer(state, { type: 'setJumpedUp', value: true });
+    // A snapshot of the same chat leaves the menus alone...
+    state = chatReducer(state, { type: 'host', message: { type: 'state', state: baseState } });
+    expect(state.ui.openMenu).toBe('history');
+    expect(state.ui.jumpedUp).toBe(true);
+    // ...but opening another chat resets the view.
+    const other: ChatState = { ...baseState, session: { ...baseState.session, id: 's2' } };
+    state = chatReducer(state, { type: 'host', message: { type: 'state', state: other } });
+    expect(state.ui.openMenu).toBeNull();
+    expect(state.ui.jumpedUp).toBe(false);
   });
 });
