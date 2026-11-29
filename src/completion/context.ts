@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { Settings } from './config';
+import { Settings } from '../core/config';
 
 export interface EditorContext {
   filename: string;

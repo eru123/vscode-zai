@@ -1,5 +1,5 @@
-import { dropProsePreamble, stripFences } from './clean';
-import { ChatMessage } from './prompt';
+import { dropProsePreamble, stripFences } from '../completion/clean';
+import { ChatMessage } from '../core/glmClient';
 
 export interface CommitPromptInput {
   repoName: string;

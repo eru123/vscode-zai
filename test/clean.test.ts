@@ -8,7 +8,7 @@ import {
   stripFences,
   trimPrefixEcho,
   trimSuffixOverlap,
-} from '../src/clean';
+} from '../src/completion/clean';
 
 test('stripFences removes a terminated fenced block', () => {
   assert.equal(stripFences('```python\n    return a + b\n```'), '    return a + b');

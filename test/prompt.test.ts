@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildMessages } from '../src/prompt';
+import { buildMessages } from '../src/completion/prompt';
 
 test('buildMessages places the cursor marker between prefix and suffix', () => {
   const [system, user] = buildMessages({

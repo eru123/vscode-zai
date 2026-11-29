@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
-import { Settings } from './config';
+import { Settings } from '../core/config';
 import { extractContext } from './context';
-import { GlmError, requestCompletion } from './glmClient';
+import { GlmError, requestCompletion } from '../core/glmClient';
 import { buildMessages } from './prompt';
 import { sanitizeCompletion } from './clean';
 

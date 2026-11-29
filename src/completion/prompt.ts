@@ -6,10 +6,9 @@ export interface PromptContext {
   maxCompletionLines: number;
 }
 
-export interface ChatMessage {
-  role: 'system' | 'user' | 'assistant';
-  content: string;
-}
+import type { ChatMessage } from '../core/glmClient';
+
+export type { ChatMessage };
 
 export function buildMessages(ctx: PromptContext): ChatMessage[] {
   const system = [

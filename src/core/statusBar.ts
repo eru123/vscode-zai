@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { ProviderState } from './completionProvider';
+import { ProviderState } from '../completion/completionProvider';
 
 const TEXT: Record<ProviderState, string> = {
   idle: '$(zap) GLM',
@@ -20,7 +20,7 @@ export class StatusBar {
       vscode.StatusBarAlignment.Right,
       100
     );
-    this.item.name = 'ZAI Autocomplete';
+    this.item.name = 'ZAI';
     this.render();
   }
 
@@ -54,7 +54,7 @@ export class StatusBar {
         ? 'zaiAutocomplete.setApiKey'
         : 'zaiAutocomplete.toggle';
 
-    const lines = [`ZAI Autocomplete: ${this.describe(effective)}`];
+    const lines = [`ZAI: ${this.describe(effective)}`];
     if (this.detail) {
       lines.push(this.detail);
     }

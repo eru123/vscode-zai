@@ -1,17 +1,17 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildCommitMessages } from '../src/commitMessage';
-import { cleanCommitMessage } from '../src/commitMessage';
+import { buildCommitMessages } from '../src/scm/commitMessage';
+import { cleanCommitMessage } from '../src/scm/commitMessage';
 
 test('buildCommitMessages describes the source and repo', () => {
   const [system, user] = buildCommitMessages({
-    repoName: 'vscode-zai-autocomplete',
+    repoName: 'vscode-zai',
     source: 'staged',
     diff: 'diff --git a/x b/x',
   });
   assert.match(system.content, /Conventional Commits/);
   assert.match(system.content, /72 characters/);
-  assert.match(user.content, /staged changes in the "vscode-zai-autocomplete" repository/);
+  assert.match(user.content, /staged changes in the "vscode-zai" repository/);
   assert.ok(user.content.includes('```diff\ndiff --git a/x b/x\n```'));
 });
 
