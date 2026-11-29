@@ -2,6 +2,7 @@ import type { ChatMode } from '../../../src/chat/session';
 import type { IndexStatus, QuotaInfo } from '../../../src/chat/types';
 import IndexChip from './IndexChip';
 import QuotaChip from './QuotaChip';
+import WatchChip from './WatchChip';
 
 interface HeaderProps {
   mode: ChatMode;
@@ -9,12 +10,16 @@ interface HeaderProps {
   models: string[];
   quota: QuotaInfo | null;
   index: IndexStatus | null;
+  /** The background reviewer's switch; undefined hides the chip. */
+  watch: boolean | undefined;
+  watching: number | undefined;
   historyOpen: boolean;
   onToggleHistory: () => void;
   onMode: (mode: ChatMode) => void;
   onModel: (model: string) => void;
   onRefreshQuota: () => void;
   onRebuildIndex: () => void;
+  onToggleWatch: (enabled: boolean) => void;
 }
 
 export default function Header({
@@ -23,12 +28,15 @@ export default function Header({
   models,
   quota,
   index,
+  watch,
+  watching,
   historyOpen,
   onToggleHistory,
   onMode,
   onModel,
   onRefreshQuota,
   onRebuildIndex,
+  onToggleWatch,
 }: HeaderProps) {
   const options = model && !models.includes(model) ? [model, ...models] : models;
   return (
@@ -41,6 +49,7 @@ export default function Header({
         <span className="spacer" />
         <QuotaChip quota={quota} onRefresh={onRefreshQuota} />
         <IndexChip index={index} onRebuild={onRebuildIndex} />
+        <WatchChip watch={watch} watching={watching} onToggle={onToggleWatch} />
         <button
           type="button"
           className="icon-button"

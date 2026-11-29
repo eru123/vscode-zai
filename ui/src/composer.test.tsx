@@ -90,4 +90,17 @@ describe('Composer', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Add file' }));
     expect(mocks.onPickFile).toHaveBeenCalledTimes(1);
   });
+
+  it('removes an attachment chip locally through its ×', () => {
+    const mocks = setup({
+      attachments: [
+        { kind: 'file', label: 'a.ts', path: '/ws/a.ts' },
+        { kind: 'selection', label: 'Selection' },
+      ],
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Remove a.ts' }));
+    expect(mocks.onRemoveAttachment).toHaveBeenCalledWith(0);
+    fireEvent.click(screen.getByRole('button', { name: 'Remove Selection' }));
+    expect(mocks.onRemoveAttachment).toHaveBeenLastCalledWith(1);
+  });
 });

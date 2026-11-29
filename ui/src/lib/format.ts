@@ -65,6 +65,28 @@ export function basename(path: string): string {
   return index === -1 ? normalized : normalized.slice(index + 1);
 }
 
+/**
+ * Paths with the directory they all share removed, so a list of changed files
+ * stays short while same-named files in different folders stay apart.
+ */
+export function stripSharedRoot(paths: readonly string[]): string[] {
+  if (paths.length === 0) {
+    return [];
+  }
+  const segments = paths.map((path) => path.replaceAll('\\', '/').split('/'));
+  const first = segments[0] ?? [];
+  // Never share past the file name, so a lone path comes back as its basename.
+  let shared = Math.max(0, first.length - 1);
+  for (const parts of segments.slice(1)) {
+    let at = 0;
+    while (at < shared && at < parts.length - 1 && parts[at] === first[at]) {
+      at += 1;
+    }
+    shared = at;
+  }
+  return segments.map((parts) => parts.slice(shared).join('/'));
+}
+
 /** Best-effort parse of a tool's arguments, which arrive as the model wrote them. */
 export function parseToolArgs(args: string): Record<string, unknown> | null {
   try {

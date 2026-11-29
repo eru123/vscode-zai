@@ -1,4 +1,13 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type ClipboardEvent,
+  type KeyboardEvent,
+  type RefObject,
+} from 'react';
 import type { AttachmentRef } from '../../../src/chat/types';
 import AttachmentChip from './AttachmentChip';
 
@@ -18,6 +27,33 @@ const BUILTIN_COMMANDS: SlashCommand[] = [
   { name: 'model', description: 'Switch model: /model <id>' },
   { name: 'mode', description: 'Switch mode: /mode ask|agent' },
 ];
+
+/** Image types the composer accepts, by paste or by the file picker. */
+const IMAGE_MIME_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+const IMAGE_ACCEPT = IMAGE_MIME_TYPES.join(',');
+
+function isImageFile(file: File): boolean {
+  return IMAGE_MIME_TYPES.includes(file.type);
+}
+
+/** The image as a `data:` URL, which is what the attachment schema can carry today. */
+function readAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.onerror = () => reject(reader.error ?? new Error(`could not read ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+}
+
+/**
+ * An image as the attachment shape the protocol parses today: a file ref
+ * whose content is the data URL. The host tells image content apart with
+ * `isImageAttachment` and describes it before the turn.
+ */
+function imageAttachment(name: string, dataUrl: string): AttachmentRef {
+  return { kind: 'file', label: name, content: dataUrl };
+}
 
 interface ComposerProps {
   value: string;
@@ -52,6 +88,7 @@ export default function Composer({
 }: ComposerProps) {
   const localRef = useRef<HTMLTextAreaElement>(null);
   const textareaRef = inputRef ?? localRef;
+  const imageInputRef = useRef<HTMLInputElement>(null);
   const [highlighted, setHighlighted] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
 
@@ -122,6 +159,36 @@ export default function Composer({
       return;
     }
     onAddAttachment(attachment);
+  };
+
+  const addImageFiles = async (files: readonly File[]) => {
+    for (const file of files) {
+      if (!isImageFile(file)) {
+        continue;
+      }
+      try {
+        onAddAttachment(imageAttachment(file.name, await readAsDataUrl(file)));
+      } catch {
+        // An unreadable image is skipped; the composer keeps working.
+      }
+    }
+  };
+
+  const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = Array.from(event.clipboardData?.files ?? []).filter(isImageFile);
+    if (files.length === 0) {
+      return;
+    }
+    // A screenshot carries no text; take the image instead of pasting nothing.
+    event.preventDefault();
+    void addImageFiles(files);
+  };
+
+  const handleImagesPicked = (event: ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(event.target.files ?? []);
+    // Reset so picking the same image twice still fires a change.
+    event.target.value = '';
+    void addImageFiles(files);
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -203,6 +270,7 @@ export default function Composer({
           disabled={disabled}
           onChange={(event) => onChange(event.target.value)}
           onKeyDown={handleKeyDown}
+          onPaste={handlePaste}
         />
       </div>
       <div className="composer-actions">
@@ -216,6 +284,26 @@ export default function Composer({
         >
           <i className="codicon codicon-new-file" aria-hidden="true" />
           <span className="composer-action-label">Add file</span>
+        </button>
+        <input
+          ref={imageInputRef}
+          type="file"
+          accept={IMAGE_ACCEPT}
+          multiple
+          hidden
+          onChange={handleImagesPicked}
+          aria-label="Image files"
+        />
+        <button
+          type="button"
+          className="composer-action"
+          onClick={() => imageInputRef.current?.click()}
+          aria-label="Add image"
+          title="Add image, or paste a screenshot into the message"
+          disabled={disabled}
+        >
+          <i className="codicon codicon-device-camera" aria-hidden="true" />
+          <span className="composer-action-label">Add image</span>
         </button>
         <button
           type="button"

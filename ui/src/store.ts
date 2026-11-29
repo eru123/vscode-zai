@@ -1,6 +1,6 @@
-import type { ChatState, HostMessage } from '../../src/chat/protocol';
+import type { ChatState, EditSummary, HostMessage, Offer } from '../../src/chat/protocol';
 import type { AssistantMessage, AssistantStep, Message, UserMessage } from '../../src/chat/session';
-import type { AttachmentRef, IndexStatus, PlanItem, QuotaInfo } from '../../src/chat/types';
+import type { AttachmentRef, IndexStatus, PlanItem, QuotaInfo, ToolCallRecord } from '../../src/chat/types';
 
 /** The assistant message a turn is currently writing, kept apart from the snapshot. */
 export interface LiveTurn {
@@ -10,6 +10,40 @@ export interface LiveTurn {
   /** False once turnEnd arrived; the message stays visible until the host's state catches up. */
   streaming: boolean;
 }
+
+export type SubagentStatus = 'running' | 'done' | 'error' | 'cancelled';
+
+/**
+ * One sub-agent the harness spawned during a turn, with the transcript it
+ * produced. A background agent outlives the turn that started it: it stays
+ * here until the next turnStart, so its report still has somewhere to land.
+ */
+export interface SubagentEntry {
+  agentId: string;
+  name: string;
+  prompt: string;
+  /** True when the reply waited for the report; false for a background agent. */
+  wait: boolean;
+  status: SubagentStatus;
+  text: string;
+  reasoning: string;
+  calls: ToolCallRecord[];
+  report?: string;
+  error?: string;
+}
+
+export type HookStatus = 'running' | 'allowed' | 'blocked' | 'failed';
+
+/** One hook run at a harness hook point; the store keeps the newest MAX_HOOKS. */
+export interface HookEvent {
+  id: number;
+  event: string;
+  status: HookStatus;
+  detail?: string;
+}
+
+/** Most hook lines kept for one turn. */
+export const MAX_HOOKS = 12;
 
 export interface Notice {
   id: number;
@@ -46,6 +80,22 @@ export interface ChatStoreState {
   noticeSeq: number;
   /** A user turn started but no assistant message exists yet. */
   turnActive: boolean;
+  /** The files each reply changed, by assistant message id, grown by `changes` events as the reply runs. */
+  changesByMessage: Record<string, EditSummary[]>;
+  /** Replies whose undo was sent and not yet answered, so the button waits instead of resending. */
+  undoPending: string[];
+  /** Sub-agents of the current turn by agent id; `subagentOrder` fixes their order. */
+  subagents: Record<string, SubagentEntry>;
+  subagentOrder: string[];
+  /** The hooks that ran during the current turn, newest first, at most MAX_HOOKS. */
+  hooks: HookEvent[];
+  hookSeq: number;
+  /** Help the background observer offers, newest first, until the host removes it. */
+  offers: Offer[];
+  /** The observer's switch; undefined until the host says whether it is on. */
+  watch: boolean | undefined;
+  /** Files the observer currently has dirty and queued for review. */
+  watching: number | undefined;
 }
 
 export type ChatAction =
@@ -56,7 +106,12 @@ export type ChatAction =
   | { type: 'clearAttachments' }
   | { type: 'resolveQuestion'; id: string }
   | { type: 'resolveConfirm'; id: string }
-  | { type: 'clearPlan' };
+  | { type: 'undoTurn'; messageId: string }
+  | { type: 'clearPlan' }
+  /** The local half of acting on an offer; the host gets the `offerAct` message from the caller. */
+  | { type: 'offerAct'; id?: string; action: 'apply' | 'dismiss' | 'dismissAll' }
+  /** Flips the chip at once; `watchStatus` confirms or corrects it. The caller sends `setWatch`. */
+  | { type: 'setWatch'; enabled: boolean };
 
 export const initialStore: ChatStoreState = {
   snapshot: null,
@@ -72,6 +127,15 @@ export const initialStore: ChatStoreState = {
   appName: null,
   noticeSeq: 0,
   turnActive: false,
+  changesByMessage: {},
+  undoPending: [],
+  subagents: {},
+  subagentOrder: [],
+  hooks: [],
+  hookSeq: 0,
+  offers: [],
+  watch: undefined,
+  watching: undefined,
 };
 
 function emptyStep(): AssistantStep {
@@ -123,12 +187,30 @@ function patchStep(
 }
 
 function attachmentKey(attachment: AttachmentRef): string {
-  return `${attachment.kind}:${attachment.label}:${attachment.path ?? ''}`;
+  // Two pasted images can share a name ("image.png") and differ in bytes; the
+  // data URL's length and tail tell them apart without hashing in the webview.
+  const content = attachment.content;
+  const imagePart =
+    content !== undefined && content.startsWith('data:image/')
+      ? `:${content.length}:${content.slice(-64)}`
+      : '';
+  return `${attachment.kind}:${attachment.label}:${attachment.path ?? ''}${imagePart}`;
 }
 
 function addNotice(state: ChatStoreState, level: Notice['level'], message: string): ChatStoreState {
   const id = state.noticeSeq + 1;
   return { ...state, noticeSeq: id, notices: [...state.notices, { id, level, message }] };
+}
+
+function withoutKey<T>(record: Record<string, T>, key: string): Record<string, T> {
+  const out = { ...record };
+  delete out[key];
+  return out;
+}
+
+/** True from the click on Undo all until the host answers for that reply. */
+export function isUndoPending(state: ChatStoreState, messageId: string): boolean {
+  return state.undoPending.includes(messageId);
 }
 
 /** Everything the chat shows in order: snapshot messages, then the live assistant turn. */
@@ -155,6 +237,82 @@ export function isBusy(state: ChatStoreState): boolean {
   return state.turnActive || (state.snapshot?.busy ?? false);
 }
 
+/** The sub-agents to show, in the order they started. */
+export function visibleSubagents(state: ChatStoreState): SubagentEntry[] {
+  const out: SubagentEntry[] = [];
+  for (const id of state.subagentOrder) {
+    const entry = state.subagents[id];
+    if (entry) {
+      out.push(entry);
+    }
+  }
+  return out;
+}
+
+function newSubagent(agentId: string, name: string, prompt: string, wait: boolean): SubagentEntry {
+  return { agentId, name, prompt, wait, status: 'running', text: '', reasoning: '', calls: [] };
+}
+
+/** Puts an entry back into the store, adding it to the order only when it is new. */
+function withSubagent(state: ChatStoreState, entry: SubagentEntry): ChatStoreState {
+  const known = state.subagents[entry.agentId] !== undefined;
+  return {
+    ...state,
+    subagents: { ...state.subagents, [entry.agentId]: entry },
+    subagentOrder: known ? state.subagentOrder : [...state.subagentOrder, entry.agentId],
+  };
+}
+
+/** One event of a sub-agent's own transcript, folded into its entry. */
+function reduceSubagentProgress(
+  state: ChatStoreState,
+  agentId: string,
+  name: string,
+  event: Extract<HostMessage, { type: 'subagentProgress' }>['event'],
+): ChatStoreState {
+  const current = state.subagents[agentId] ?? newSubagent(agentId, name, '', false);
+  let entry: SubagentEntry;
+  switch (event.type) {
+    case 'assistantStart':
+      entry = current;
+      break;
+    case 'textDelta':
+      entry = { ...current, text: current.text + event.delta };
+      break;
+    case 'reasoningDelta':
+      entry = { ...current, reasoning: current.reasoning + event.delta };
+      break;
+    case 'toolStart': {
+      const call: ToolCallRecord = { ...event.call, status: 'running' };
+      const exists = current.calls.some((item) => item.id === call.id);
+      entry = {
+        ...current,
+        calls: exists ? current.calls.map((item) => (item.id === call.id ? call : item)) : [...current.calls, call],
+      };
+      break;
+    }
+    case 'toolEnd': {
+      const record = {
+        status: event.isError ? ('error' as const) : ('done' as const),
+        result: event.result,
+        ...(event.details ? { details: event.details } : {}),
+      };
+      const exists = current.calls.some((item) => item.id === event.callId);
+      entry = {
+        ...current,
+        calls: exists
+          ? current.calls.map((item) => (item.id === event.callId ? { ...item, ...record } : item))
+          : // The matching toolStart never made it; still show what came back.
+            [...current.calls, { id: event.callId, name: 'tool', args: '{}', ...record }],
+      };
+      break;
+    }
+    default:
+      return state;
+  }
+  return withSubagent(state, { ...entry, name });
+}
+
 export function chatReducer(state: ChatStoreState, action: ChatAction): ChatStoreState {
   switch (action.type) {
     case 'dismissNotice':
@@ -174,8 +332,27 @@ export function chatReducer(state: ChatStoreState, action: ChatAction): ChatStor
       return { ...state, questions: state.questions.filter((question) => question.id !== action.id) };
     case 'resolveConfirm':
       return { ...state, confirms: state.confirms.filter((confirm) => confirm.id !== action.id) };
+    case 'undoTurn':
+      return isUndoPending(state, action.messageId)
+        ? state
+        : { ...state, undoPending: [...state.undoPending, action.messageId] };
     case 'clearPlan':
       return state.plan ? { ...state, plan: null } : state;
+    case 'offerAct': {
+      // Apply leaves the offer: the host starts a turn and removes it when it
+      // chooses. Dismissals leave at once rather than waiting for offerRemoved.
+      if (action.action === 'dismissAll') {
+        return state.offers.length === 0 ? state : { ...state, offers: [] };
+      }
+      if (action.action === 'dismiss' && action.id !== undefined) {
+        return state.offers.some((offer) => offer.id === action.id)
+          ? { ...state, offers: state.offers.filter((offer) => offer.id !== action.id) }
+          : state;
+      }
+      return state;
+    }
+    case 'setWatch':
+      return state.watch === action.enabled ? state : { ...state, watch: action.enabled };
     case 'host':
       return reduceHostMessage(state, action.message);
     default:
@@ -198,6 +375,21 @@ function reduceHostMessage(state: ChatStoreState, message: HostMessage): ChatSto
           live = null;
         }
       }
+      // A reply the session no longer shows (another chat was opened) takes its card with it.
+      const shown = new Set(snapshot.session.messages.map((item) => item.id));
+      if (live) {
+        shown.add(live.message.id);
+      }
+      let changesByMessage = state.changesByMessage;
+      let undoPending = state.undoPending;
+      for (const id of Object.keys(changesByMessage)) {
+        if (!shown.has(id)) {
+          changesByMessage = withoutKey(changesByMessage, id);
+          undoPending = undoPending.filter((pending) => pending !== id);
+        }
+      }
+      // Another session has no part in the turn that ran here: its agents and hooks go with it.
+      const sessionChanged = state.snapshot !== null && state.snapshot.session.id !== snapshot.session.id;
       return {
         ...state,
         snapshot,
@@ -207,6 +399,14 @@ function reduceHostMessage(state: ChatStoreState, message: HostMessage): ChatSto
         turnActive: snapshot.busy ? state.turnActive : false,
         quota: snapshot.quota ?? null,
         index: snapshot.index,
+        changesByMessage,
+        undoPending,
+        // The snapshot carries the observer's state only once a host has it; an
+        // older host omits the keys, and then what watchStatus said stands.
+        ...(snapshot.offers !== undefined ? { offers: snapshot.offers } : {}),
+        ...(snapshot.watch !== undefined ? { watch: snapshot.watch } : {}),
+        ...(snapshot.watching !== undefined ? { watching: snapshot.watching } : {}),
+        ...(sessionChanged ? { subagents: {}, subagentOrder: [], hooks: [] } : {}),
       };
     }
     case 'turnStart': {
@@ -234,6 +434,11 @@ function reduceHostMessage(state: ChatStoreState, message: HostMessage): ChatSto
         turnActive: true,
         questions: [],
         confirms: [],
+        undoPending: state.undoPending.length === 0 ? state.undoPending : [],
+        // Agents and hooks belong to the turn that spawned them; offers stay until the host drops them.
+        subagents: {},
+        subagentOrder: [],
+        hooks: [],
       };
     }
     case 'assistantStart': {
@@ -284,6 +489,27 @@ function reduceHostMessage(state: ChatStoreState, message: HostMessage): ChatSto
       const live = ensureLive(state, message.messageId, state.live?.stepIndex ?? 0);
       return { ...state, live: { ...live, message: { ...live.message, usage: message.usage } } };
     }
+    case 'changes': {
+      const edits = state.changesByMessage[message.messageId];
+      return {
+        ...state,
+        changesByMessage: {
+          ...state.changesByMessage,
+          [message.messageId]: [...(edits ?? []), ...message.edits],
+        },
+      };
+    }
+    case 'changesUndone': {
+      const edits = state.changesByMessage[message.messageId];
+      if (!edits && !isUndoPending(state, message.messageId)) {
+        return state;
+      }
+      return {
+        ...state,
+        changesByMessage: withoutKey(state.changesByMessage, message.messageId),
+        undoPending: state.undoPending.filter((pending) => pending !== message.messageId),
+      };
+    }
     case 'turnEnd': {
       if (!state.live) {
         return state.turnActive ? { ...state, turnActive: false } : state;
@@ -319,6 +545,8 @@ function reduceHostMessage(state: ChatStoreState, message: HostMessage): ChatSto
     }
     case 'questionResolved':
       return { ...state, questions: state.questions.filter((question) => question.id !== message.id) };
+    case 'confirmResolved':
+      return { ...state, confirms: state.confirms.filter((confirm) => confirm.id !== message.id) };
     case 'confirmRequest': {
       const confirm: ConfirmRequest = { id: message.id, message: message.message };
       const exists = state.confirms.some((item) => item.id === confirm.id);
@@ -326,8 +554,12 @@ function reduceHostMessage(state: ChatStoreState, message: HostMessage): ChatSto
     }
     case 'plan':
       return { ...state, plan: message.items };
-    case 'notice':
-      return addNotice(state, message.level, message.message);
+    case 'notice': {
+      // Every undoTurn is answered with a notice, so a refused or failed undo
+      // puts its button back instead of leaving it disabled.
+      const next = addNotice(state, message.level, message.message);
+      return next.undoPending.length === 0 ? next : { ...next, undoPending: [] };
+    }
     case 'attachment': {
       const key = attachmentKey(message.attachment);
       if (state.attachments.some((item) => attachmentKey(item) === key)) {
@@ -339,6 +571,44 @@ function reduceHostMessage(state: ChatStoreState, message: HostMessage): ChatSto
       return { ...state, quota: message.quota };
     case 'indexStatus':
       return { ...state, index: message.status };
+    case 'hookEvent': {
+      const id = state.hookSeq + 1;
+      const hook: HookEvent = {
+        id,
+        event: message.event,
+        status: message.status,
+        ...(message.detail !== undefined ? { detail: message.detail } : {}),
+      };
+      return { ...state, hookSeq: id, hooks: [hook, ...state.hooks].slice(0, MAX_HOOKS) };
+    }
+    case 'subagentStart':
+      return withSubagent(state, newSubagent(message.agentId, message.name, message.prompt, message.wait));
+    case 'subagentProgress':
+      return reduceSubagentProgress(state, message.agentId, message.name, message.event);
+    case 'subagentEnd': {
+      const status: SubagentStatus = message.cancelled ? 'cancelled' : message.error ? 'error' : 'done';
+      const current = state.subagents[message.agentId] ?? newSubagent(message.agentId, message.name, '', false);
+      return withSubagent(state, {
+        ...current,
+        name: message.name,
+        status,
+        report: message.report,
+        ...(message.error !== undefined ? { error: message.error } : {}),
+      });
+    }
+    case 'offer':
+      return {
+        ...state,
+        offers: [message.offer, ...state.offers.filter((offer) => offer.id !== message.offer.id)],
+      };
+    case 'offerRemoved':
+      return state.offers.some((offer) => offer.id === message.id)
+        ? { ...state, offers: state.offers.filter((offer) => offer.id !== message.id) }
+        : state;
+    case 'offersReset':
+      return { ...state, offers: message.offers };
+    case 'watchStatus':
+      return { ...state, watch: message.enabled, watching: message.watching };
     default:
       return state;
   }

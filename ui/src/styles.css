@@ -428,6 +428,120 @@ button.chip:hover {
   font-size: 0.72em;
 }
 
+/* Changes card: the files a reply changed, undone together ------------------- */
+
+.changes-card {
+  border: 1px solid var(--vscode-panel-border);
+  border-left: 2px solid var(--vscode-textLink-foreground);
+  border-radius: 6px;
+  background: var(--vscode-editor-background);
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.8em;
+}
+
+.changes-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--vscode-descriptionForeground);
+}
+
+.changes-header .codicon {
+  color: var(--vscode-textLink-foreground);
+  flex: none;
+}
+
+.changes-summary {
+  flex: 1;
+  min-width: 0;
+}
+
+.changes-total {
+  font-family: var(--vscode-editor-font-family);
+  white-space: nowrap;
+}
+
+.changes-list {
+  list-style: none;
+  margin: 0;
+  padding: 0 0 0 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.changes-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.changes-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--vscode-textLink-foreground);
+  padding: 0;
+  font-size: inherit;
+  font-family: var(--vscode-editor-font-family);
+  text-align: left;
+}
+
+.changes-file span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.changes-file:hover {
+  text-decoration: underline;
+}
+
+.changes-counts {
+  display: inline-flex;
+  gap: 6px;
+  flex: none;
+  font-family: var(--vscode-editor-font-family);
+  color: var(--vscode-descriptionForeground);
+}
+
+.changes-created {
+  font-style: italic;
+}
+
+.changes-added {
+  color: var(--vscode-gitDecoration-addedResourceForeground, var(--vscode-descriptionForeground));
+}
+
+.changes-removed {
+  color: var(--vscode-gitDecoration-deletedResourceForeground, var(--vscode-descriptionForeground));
+}
+
+.changes-undo {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid var(--vscode-panel-border);
+  border-radius: 4px;
+  background: var(--vscode-button-secondaryBackground, transparent);
+  color: var(--vscode-button-secondaryForeground, var(--vscode-foreground));
+  padding: 2px 8px;
+  font-size: 0.85em;
+}
+
+.changes-undo:hover:not(:disabled) {
+  background: var(--vscode-button-secondaryHoverBackground, var(--vscode-toolbar-hoverBackground));
+}
+
 /* Notices ----------------------------------------------------------------- */
 
 .notice-stack {
@@ -480,13 +594,359 @@ button.chip:hover {
   height: 20px;
 }
 
-/* Pending cards (question / confirm) ---------------------------------------- */
+/* Pending cards (hooks / sub-agents / offers / question / confirm) ------------- */
 
 .pending-region {
   display: flex;
   flex-direction: column;
   gap: 6px;
   padding: 0 10px 6px;
+  /* An expanded transcript must not push the composer off screen. */
+  max-height: 55vh;
+  overflow-y: auto;
+}
+
+.pending-region .plan-card {
+  margin: 0;
+}
+
+/* Hooks: one compact line per run, colored by its verdict --------------------- */
+
+.hook-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.hook-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.76em;
+  font-family: var(--vscode-editor-font-family);
+  color: var(--vscode-descriptionForeground);
+  min-width: 0;
+}
+
+.hook-line .codicon {
+  flex: none;
+  font-size: 0.95em;
+}
+
+.hook-line span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hook-allowed {
+  color: var(--vscode-descriptionForeground);
+}
+
+.hook-running {
+  color: var(--vscode-descriptionForeground);
+  opacity: 0.85;
+}
+
+.hook-blocked {
+  color: var(--vscode-errorForeground);
+}
+
+.hook-failed {
+  color: var(--vscode-editorWarning-foreground);
+}
+
+/* Sub-agent card: header, then a collapsible transcript and report ------------- */
+
+.subagent-card {
+  border: 1px solid var(--vscode-panel-border);
+  border-left: 2px solid var(--vscode-textLink-foreground);
+  border-radius: 6px;
+  background: var(--vscode-editor-background);
+  font-size: 0.84em;
+  overflow: hidden;
+}
+
+.subagent-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--vscode-foreground);
+  padding: 5px 8px;
+  text-align: left;
+}
+
+.subagent-header:hover {
+  background: var(--vscode-list-hoverBackground);
+}
+
+.subagent-status {
+  flex: none;
+  color: var(--vscode-textLink-foreground);
+}
+
+.subagent-done .subagent-status {
+  color: var(--vscode-testing-iconPassed, var(--vscode-descriptionForeground));
+}
+
+.subagent-error .subagent-status {
+  color: var(--vscode-errorForeground);
+}
+
+.subagent-cancelled .subagent-status {
+  color: var(--vscode-descriptionForeground);
+}
+
+.subagent-title {
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.subagent-badge {
+  flex: none;
+  margin-left: auto;
+  padding: 0 6px;
+  border-radius: 8px;
+  background: var(--vscode-badge-background);
+  color: var(--vscode-badge-foreground);
+  font-size: 0.82em;
+  font-weight: normal;
+  white-space: nowrap;
+}
+
+.subagent-chevron {
+  flex: none;
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.85em;
+}
+
+.subagent-body {
+  border-top: 1px solid var(--vscode-panel-border);
+  padding: 6px 8px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.subagent-prompt {
+  margin: 0;
+  color: var(--vscode-descriptionForeground);
+  font-style: italic;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.subagent-transcript {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.subagent-report {
+  margin: 0;
+  padding: 2px 10px;
+  border-left: 2px solid var(--vscode-textLink-foreground);
+  color: var(--vscode-foreground);
+  overflow-wrap: anywhere;
+}
+
+.subagent-report .markdown {
+  font-size: 0.95em;
+}
+
+/* Offers from the background reviewer ------------------------------------------ */
+
+.offers-card {
+  border: 1px solid var(--vscode-panel-border);
+  border-left: 2px solid var(--vscode-charts-yellow, var(--vscode-editorWarning-foreground));
+  border-radius: 6px;
+  background: var(--vscode-editor-background);
+  padding: 6px 8px;
+  font-size: 0.84em;
+}
+
+.offers-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--vscode-descriptionForeground);
+  font-weight: 600;
+}
+
+.offers-header .codicon {
+  color: var(--vscode-charts-yellow, var(--vscode-editorWarning-foreground));
+  flex: none;
+}
+
+.offers-clear {
+  margin-left: auto;
+}
+
+.offer-list {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.offer {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 0 2px;
+  border-top: 1px solid var(--vscode-panel-border);
+  min-width: 0;
+}
+
+.offer:first-child {
+  border-top: 0;
+  padding-top: 2px;
+}
+
+.offer-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.offer-kind {
+  flex: none;
+  font-size: 0.86em;
+  text-transform: capitalize;
+}
+
+.offer-kind-bug {
+  color: var(--vscode-errorForeground);
+}
+
+.offer-kind-improvement {
+  color: var(--vscode-textLink-foreground);
+}
+
+.offer-kind-test {
+  color: var(--vscode-charts-yellow, var(--vscode-editorWarning-foreground));
+}
+
+.offer-kind-next_step {
+  color: var(--vscode-charts-blue, var(--vscode-textLink-foreground));
+}
+
+.offer-kind-diagnostic {
+  color: var(--vscode-editorWarning-foreground);
+}
+
+.offer-title {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.offer-confidence {
+  flex: none;
+  color: var(--vscode-descriptionForeground);
+  font-family: var(--vscode-editor-font-family);
+  font-size: 0.86em;
+}
+
+.offer-dismiss {
+  width: 20px;
+  height: 20px;
+  color: var(--vscode-descriptionForeground);
+}
+
+.offer-detail {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  border: 0;
+  background: transparent;
+  color: var(--vscode-foreground);
+  padding: 0;
+  text-align: left;
+  font-size: 0.95em;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.offer-detail.expanded {
+  display: block;
+  -webkit-line-clamp: unset;
+}
+
+.offer-detail:hover {
+  text-decoration: underline;
+}
+
+.offer-suggestion {
+  margin: 0;
+  padding: 6px 8px;
+  max-height: 240px;
+  overflow: auto;
+  background: var(--vscode-textCodeBlock-background);
+  border-radius: 4px;
+  font-family: var(--vscode-editor-font-family);
+  font-size: var(--vscode-editor-font-size, 0.9em);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.offer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.offer-path {
+  flex: 1;
+  min-width: 0;
+}
+
+.offer-path span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.offer-apply {
+  flex: none;
+  margin-left: auto;
+}
+
+/* Watch chip ------------------------------------------------------------------ */
+
+.watch-chip.watch-on {
+  color: var(--vscode-textLink-foreground);
+}
+
+/* Message origin labels (sub-agent report / system) ---------------------------- */
+
+.message-origin {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.78em;
+  color: var(--vscode-descriptionForeground);
+}
+
+.message-origin .codicon {
+  flex: none;
 }
 
 .pending-card {

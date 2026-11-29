@@ -1,6 +1,8 @@
 import { useState } from 'react';
+import type { EditSummary } from '../../../src/chat/protocol';
 import type { AssistantMessage, AssistantStep } from '../../../src/chat/session';
 import { formatTokens } from '../lib/format';
+import ChangesCard from './ChangesCard';
 import Markdown from './Markdown';
 import ToolCard from './ToolCard';
 
@@ -8,10 +10,21 @@ interface AssistantMessageViewProps {
   message: AssistantMessage;
   /** True while this message is still streaming from the host. */
   live?: boolean;
+  /** The files this reply changed so far; the card under the steps offers to undo them. */
+  changes?: EditSummary[];
+  undoPending?: boolean;
+  onUndo?: () => void;
   onOpenFile: (path: string, line?: number) => void;
 }
 
-export default function AssistantMessageView({ message, live = false, onOpenFile }: AssistantMessageViewProps) {
+export default function AssistantMessageView({
+  message,
+  live = false,
+  changes,
+  undoPending = false,
+  onUndo,
+  onOpenFile,
+}: AssistantMessageViewProps) {
   const usage = message.usage;
   const hasUsage = usage !== undefined && (usage.promptTokens !== undefined || usage.completionTokens !== undefined);
   return (
@@ -26,6 +39,9 @@ export default function AssistantMessageView({ message, live = false, onOpenFile
           <StepView key={index} step={step} live={live} onOpenFile={onOpenFile} />
         ))}
       </div>
+      {changes && changes.length > 0 && onUndo && (
+        <ChangesCard edits={changes} pending={undoPending} disabled={live} onOpenFile={onOpenFile} onUndo={onUndo} />
+      )}
       {message.error && (
         <div className="error-banner" role="alert">
           <i className="codicon codicon-error" aria-hidden="true" />

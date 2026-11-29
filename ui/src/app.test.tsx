@@ -146,4 +146,127 @@ describe('App', () => {
     fireEvent.click(screen.getByLabelText('Dismiss notification'));
     expect(screen.queryByText('Indexed 12 files')).toBeNull();
   });
+
+  it('removes a composer attachment chip locally, without a host message', () => {
+    const fake = fakeHost();
+    render(<App host={fake.host} />);
+    fake.emit({ type: 'state', state });
+    fake.emit({
+      type: 'attachment',
+      attachment: { kind: 'file', label: 'a.ts', path: '/ws/a.ts' },
+    });
+    expect(screen.getByText('a.ts')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Remove a.ts' }));
+    expect(screen.queryByText('a.ts')).toBeNull();
+    expect(fake.sent.some((message) => message.type === 'send')).toBe(false);
+  });
+
+  it('shows hooks, sub-agents and offers above the composer, in that order', () => {
+    const fake = fakeHost();
+    const { container } = render(<App host={fake.host} />);
+    fake.emit({ type: 'state', state });
+    expect(container.querySelector('.pending-region')).toBeNull();
+
+    fake.emit({ type: 'turnStart', message: { id: 'u1', role: 'user', text: 'go', attachments: [], createdAt: 1 } });
+    fake.emit({ type: 'hookEvent', event: 'PreToolUse', status: 'allowed', detail: 'ok' });
+    fake.emit({ type: 'subagentStart', agentId: 'a1', name: 'reviewer', prompt: 'Check it', wait: false });
+    fake.emit({ type: 'offer', offer: { id: 'o1', kind: 'bug', title: 'A bug', detail: 'It breaks', confidence: 0.9, createdAt: 1 } });
+
+    const region = container.querySelector('.pending-region') as HTMLElement;
+    const order = Array.from(region.children).map((child) => child.className.split(' ')[0]);
+    expect(order.slice(0, 3)).toEqual(['hook-lines', 'subagent-card', 'offers-card']);
+    expect(screen.getByText('hook PreToolUse · allowed')).toBeTruthy();
+    expect(screen.getByText('Sub-agent · reviewer')).toBeTruthy();
+    expect(screen.getByText('Suggestions · 1')).toBeTruthy();
+
+    // A new turn sweeps the turn's hooks and agents; the offer waits for the host.
+    fake.emit({ type: 'turnStart', message: { id: 'u2', role: 'user', text: 'more', attachments: [], createdAt: 1 } });
+    expect(screen.queryByText('hook PreToolUse · allowed')).toBeNull();
+    expect(screen.queryByText('Sub-agent · reviewer')).toBeNull();
+    expect(screen.getByText('Suggestions · 1')).toBeTruthy();
+  });
+
+  it('sends offerAct for apply and dismiss, and drops a dismissed offer at once', () => {
+    const fake = fakeHost();
+    render(<App host={fake.host} />);
+    fake.emit({
+      type: 'state',
+      state: { ...state, offers: [{ id: 'o1', kind: 'bug', title: 'A bug', detail: 'It breaks', confidence: 0.9, createdAt: 1 }] },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply in chat' }));
+    expect(fake.sent).toContainEqual({ type: 'offerAct', id: 'o1', action: 'apply' });
+    expect(screen.getByText('A bug')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss suggestion' }));
+    expect(fake.sent).toContainEqual({ type: 'offerAct', id: 'o1', action: 'dismiss' });
+    expect(screen.queryByText('A bug')).toBeNull();
+  });
+
+  it('sends dismissAll from the suggestions header', () => {
+    const fake = fakeHost();
+    render(<App host={fake.host} />);
+    fake.emit({
+      type: 'state',
+      state: {
+        ...state,
+        offers: [
+          { id: 'o1', kind: 'bug', title: 'A bug', detail: 'It breaks', confidence: 0.9, createdAt: 1 },
+          { id: 'o2', kind: 'test', title: 'A test', detail: 'Missing', confidence: 0.5, createdAt: 1 },
+        ],
+      },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+    expect(fake.sent).toContainEqual({ type: 'offerAct', action: 'dismissAll' });
+    expect(screen.queryByText('Suggestions · 2')).toBeNull();
+  });
+
+  it('shows a sub-agent report that lands after the turn ended', () => {
+    const fake = fakeHost();
+    render(<App host={fake.host} />);
+    fake.emit({ type: 'state', state });
+    fake.emit({ type: 'turnStart', message: { id: 'u1', role: 'user', text: 'go', attachments: [], createdAt: 1 } });
+    fake.emit({ type: 'assistantStart', messageId: 'a1', stepIndex: 0 });
+    fake.emit({ type: 'subagentStart', agentId: 'bg', name: 'reviewer', prompt: 'Check it', wait: false });
+    fake.emit({ type: 'turnEnd', messageId: 'a1' });
+
+    expect(screen.getByText('Sub-agent · reviewer')).toBeTruthy();
+    fake.emit({ type: 'subagentEnd', agentId: 'bg', name: 'reviewer', report: 'All good', cancelled: false });
+    expect(screen.getByText('All good')).toBeTruthy();
+  });
+
+  it('toggles the background reviewer from the header chip', () => {
+    const fake = fakeHost();
+    const { container } = render(<App host={fake.host} />);
+    fake.emit({ type: 'state', state });
+    expect(container.querySelector('.watch-chip')).toBeNull();
+
+    fake.emit({ type: 'watchStatus', enabled: true, watching: 3 });
+    const chip = screen.getByRole('button', { name: /watching 3 files/ });
+    expect(chip.textContent).toContain('Watch on');
+    fireEvent.click(chip);
+    expect(fake.sent).toContainEqual({ type: 'setWatch', enabled: false });
+    expect(screen.getByRole('button', { name: /Background reviewer: off/ }).textContent).toContain('Watch off');
+
+    fake.emit({ type: 'watchStatus', enabled: true, watching: 1 });
+    expect(screen.getByRole('button', { name: /watching 1 files/ }).textContent).toContain('Watch on');
+  });
+
+  it('labels a sub-agent report in the conversation', () => {
+    const fake = fakeHost();
+    render(<App host={fake.host} />);
+    fake.emit({
+      type: 'state',
+      state: {
+        ...state,
+        session: {
+          ...state.session,
+          messages: [
+            { id: 'r1', role: 'user', origin: 'subagent', text: 'Done: fixed it', attachments: [], createdAt: 1 },
+          ],
+        },
+      },
+    });
+    expect(screen.getByText('Sub-agent report')).toBeTruthy();
+  });
 });

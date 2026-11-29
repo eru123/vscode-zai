@@ -2,15 +2,18 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'r
 import type { UiMessage } from '../../src/chat/protocol';
 import type { AttachmentRef } from '../../src/chat/types';
 import type { Host } from './host';
-import { chatReducer, initialStore, isBusy, visibleMessages } from './store';
+import { chatReducer, initialStore, isBusy, visibleMessages, visibleSubagents } from './store';
 import Composer from './components/Composer';
 import ConfirmCard from './components/ConfirmCard';
 import Header from './components/Header';
+import HookLine from './components/HookLine';
 import MessageList from './components/MessageList';
 import NoticeList from './components/NoticeList';
+import OffersCard from './components/OffersCard';
 import PlanCard from './components/PlanCard';
 import QuestionCard from './components/QuestionCard';
 import SessionHistory from './components/SessionHistory';
+import SubagentCard from './components/SubagentCard';
 
 export default function App({ host }: { host: Host }) {
   const [store, dispatch] = useReducer(chatReducer, initialStore);
@@ -58,18 +61,51 @@ export default function App({ host }: { host: Host }) {
   const handleConfirm = useCallback(
     (id: string, ok: boolean) => {
       send({ type: 'confirmReply', id, ok });
-      // The protocol has no acknowledgement, so the card leaves immediately.
+      // The card leaves now rather than waiting for the host's confirmResolved,
+      // which also removes it in case this surface never sent the reply.
       dispatch({ type: 'resolveConfirm', id });
+    },
+    [send],
+  );
+
+  const handleUndoTurn = useCallback(
+    (messageId: string) => {
+      send({ type: 'undoTurn', messageId });
+      dispatch({ type: 'undoTurn', messageId });
     },
     [send],
   );
 
   const dismissNotice = useCallback((id: number) => dispatch({ type: 'dismissNotice', id }), []);
 
+  const handleOfferAct = useCallback(
+    (id: string | undefined, action: 'apply' | 'dismiss' | 'dismissAll') => {
+      send(id === undefined ? { type: 'offerAct', action } : { type: 'offerAct', id, action });
+      dispatch({ type: 'offerAct', action, ...(id !== undefined ? { id } : {}) });
+    },
+    [send],
+  );
+
+  const handleSetWatch = useCallback(
+    (enabled: boolean) => {
+      send({ type: 'setWatch', enabled });
+      dispatch({ type: 'setWatch', enabled });
+    },
+    [send],
+  );
+
   const busy = isBusy(store);
   const messages = useMemo(() => visibleMessages(store), [store]);
+  const subagents = useMemo(() => visibleSubagents(store), [store]);
   const liveId = store.live?.message.id;
   const liveStreaming = store.live?.streaming ?? false;
+  const pendingOpen =
+    store.hooks.length > 0 ||
+    subagents.length > 0 ||
+    store.offers.length > 0 ||
+    store.plan !== null ||
+    store.questions.length > 0 ||
+    store.confirms.length > 0;
 
   return (
     <div className="app">
@@ -79,12 +115,15 @@ export default function App({ host }: { host: Host }) {
         models={snapshot?.models ?? []}
         quota={store.quota}
         index={store.index}
+        watch={store.watch}
+        watching={store.watching}
         historyOpen={historyOpen}
         onToggleHistory={() => setHistoryOpen((open) => !open)}
         onMode={(mode) => send({ type: 'setMode', mode })}
         onModel={(model) => send({ type: 'setModel', model })}
         onRefreshQuota={() => send({ type: 'refreshQuota' })}
         onRebuildIndex={() => send({ type: 'rebuildIndex' })}
+        onToggleWatch={handleSetWatch}
       />
       {snapshot && !snapshot.trusted && (
         <div className="banner" role="alert">
@@ -122,6 +161,9 @@ export default function App({ host }: { host: Host }) {
             liveStreaming={liveStreaming}
             loading={!snapshot}
             apiKeySet={snapshot?.apiKeySet ?? true}
+            changesByMessage={store.changesByMessage}
+            undoPending={store.undoPending}
+            onUndoTurn={handleUndoTurn}
             onOpenFile={openFile}
             onPickSuggestion={(text) => {
               setDraft(text);
@@ -129,9 +171,20 @@ export default function App({ host }: { host: Host }) {
             }}
             onRequestApiKey={() => send({ type: 'requestApiKey' })}
           />
-          {store.plan && <PlanCard items={store.plan} />}
-          {(store.questions.length > 0 || store.confirms.length > 0) && (
+          {pendingOpen && (
             <div className="pending-region">
+              <HookLine hooks={store.hooks} />
+              {subagents.map((agent) => (
+                <SubagentCard key={agent.agentId} agent={agent} onOpenFile={openFile} />
+              ))}
+              <OffersCard
+                offers={store.offers}
+                onApply={(id) => handleOfferAct(id, 'apply')}
+                onDismiss={(id) => handleOfferAct(id, 'dismiss')}
+                onDismissAll={() => handleOfferAct(undefined, 'dismissAll')}
+                onOpenFile={openFile}
+              />
+              {store.plan && <PlanCard items={store.plan} />}
               {store.questions.map((question) => (
                 <QuestionCard key={question.id} request={question} onAnswer={handleAnswer} />
               ))}

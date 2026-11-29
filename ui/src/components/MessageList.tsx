@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import type { EditSummary } from '../../../src/chat/protocol';
 import type { Message } from '../../../src/chat/session';
 import AssistantMessageView from './AssistantMessageView';
 import UserMessageView from './UserMessageView';
@@ -10,6 +11,10 @@ interface MessageListProps {
   liveStreaming: boolean;
   loading: boolean;
   apiKeySet: boolean;
+  /** The files each reply changed, by message id, shown as a card with an undo under the reply. */
+  changesByMessage: Record<string, EditSummary[]>;
+  undoPending: string[];
+  onUndoTurn: (messageId: string) => void;
   onOpenFile: (path: string, line?: number) => void;
   onPickSuggestion: (text: string) => void;
   onRequestApiKey: () => void;
@@ -21,6 +26,9 @@ export default function MessageList({
   liveStreaming,
   loading,
   apiKeySet,
+  changesByMessage,
+  undoPending,
+  onUndoTurn,
   onOpenFile,
   onPickSuggestion,
   onRequestApiKey,
@@ -33,7 +41,7 @@ export default function MessageList({
     if (element && stickToBottom.current) {
       element.scrollTop = element.scrollHeight;
     }
-  }, [messages, liveId, liveStreaming]);
+  }, [messages, liveId, liveStreaming, changesByMessage]);
 
   const handleScroll = () => {
     const element = listRef.current;
@@ -75,6 +83,9 @@ export default function MessageList({
               key={message.id}
               message={message}
               live={message.id === liveId && liveStreaming}
+              changes={changesByMessage[message.id]}
+              undoPending={undoPending.includes(message.id)}
+              onUndo={() => onUndoTurn(message.id)}
               onOpenFile={onOpenFile}
             />
           ),
