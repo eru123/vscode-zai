@@ -10,11 +10,26 @@
     },
     {
       "type": "npm",
-      "script": "watch",
+      "script": "build",
+      "group": { "kind": "build", "isDefault": true },
+      "label": "npm: build",
+      "problemMatcher": []
+    },
+    {
+      "type": "npm",
+      "script": "watch:ext",
       "group": "build",
-      "label": "npm: watch",
+      "label": "npm: watch:ext",
       "isBackground": true,
-      "problemMatcher": "$tsc-watch"
+      "problemMatcher": []
+    },
+    {
+      "type": "npm",
+      "script": "watch:webview",
+      "group": "build",
+      "label": "npm: watch:webview",
+      "isBackground": true,
+      "problemMatcher": []
     }
   ]
 }

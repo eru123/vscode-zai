@@ -1,73 +1,158 @@
 {
-  "name": "vscode-zai-autocomplete",
-  "displayName": "ZAI GLM Autocomplete",
-  "description": "Inline code completion for VS Code and VSCodium, powered by the GLM Coding Plan (Z.AI). Ghost-text suggestions from glm-5.3-flash and friends.",
-  "version": "0.2.0",
+  "name": "vscode-zai",
+  "displayName": "ZAI",
+  "description": "An AI coding assistant for VSCodium that lives in the editor: inline completions, commit messages, chat, inline edits, code actions, and project-wide context. Runs on your own GLM Coding Plan key.",
+  "version": "0.3.0",
   "publisher": "eru123",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/eru123/vscode-zai-autocomplete.git"
+    "url": "https://github.com/eru123/vscode-zai.git"
   },
   "icon": "icon.png",
   "keywords": [
-    "autocomplete",
     "ai",
+    "llm",
     "glm",
+    "zai",
     "z.ai",
     "zhipu",
-    "inline completion",
+    "coding assistant",
+    "code completion",
     "copilot",
+    "autocomplete",
+    "inline completion",
+    "chat",
+    "commit message",
+    "pair programming",
+    "vscodium",
+    "vscodium extension",
     "codium"
   ],
   "categories": [
-    "Programming Languages",
     "Machine Learning",
     "Other"
   ],
   "engines": {
-    "vscode": "^1.84.0"
+    "vscode": "^1.95.0"
   },
   "activationEvents": [
     "onStartupFinished"
   ],
-  "main": "./out/src/extension.js",
+  "main": "./dist/extension.js",
   "contributes": {
     "commands": [
       {
         "command": "zaiAutocomplete.setApiKey",
         "title": "Set API Key",
-        "category": "ZAI Autocomplete"
+        "category": "ZAI"
       },
       {
         "command": "zaiAutocomplete.clearApiKey",
         "title": "Clear API Key",
-        "category": "ZAI Autocomplete"
+        "category": "ZAI"
       },
       {
         "command": "zaiAutocomplete.toggle",
         "title": "Enable/Disable Suggestions",
-        "category": "ZAI Autocomplete"
+        "category": "ZAI"
       },
       {
         "command": "zaiAutocomplete.trigger",
         "title": "Suggest Completion at Cursor",
-        "category": "ZAI Autocomplete"
+        "category": "ZAI"
       },
       {
         "command": "zaiAutocomplete.showLogs",
         "title": "Show Logs",
-        "category": "ZAI Autocomplete"
+        "category": "ZAI"
       },
       {
         "command": "zaiAutocomplete.generateCommitMessage",
         "title": "Generate Commit Message",
-        "category": "ZAI Autocomplete",
+        "category": "ZAI",
         "icon": "$(sparkle)"
+      },
+      {
+        "command": "zai.chat.open",
+        "title": "Open Chat",
+        "category": "ZAI",
+        "icon": "$(comment-discussion)"
+      },
+      {
+        "command": "zai.chat.openEditor",
+        "title": "Open Chat in Editor",
+        "category": "ZAI",
+        "icon": "$(go-to-file)"
+      },
+      {
+        "command": "zai.edit.selection",
+        "title": "Edit Selection with Instructions",
+        "category": "ZAI",
+        "icon": "$(sparkle)"
+      },
+      {
+        "command": "zai.explain.selection",
+        "title": "Explain Selection",
+        "category": "ZAI"
+      },
+      {
+        "command": "zai.addTests.selection",
+        "title": "Add Tests for Selection",
+        "category": "ZAI"
+      },
+      {
+        "command": "zai.fix.diagnostic",
+        "title": "Fix This Problem",
+        "category": "ZAI"
+      },
+      {
+        "command": "zai.terminal.explain",
+        "title": "Explain Terminal Output",
+        "category": "ZAI"
+      },
+      {
+        "command": "zai.terminal.fix",
+        "title": "Fix This Terminal Error",
+        "category": "ZAI"
+      },
+      {
+        "command": "zai.index.rebuild",
+        "title": "Rebuild Codebase Index",
+        "category": "ZAI"
+      },
+      {
+        "command": "zai.quota.refresh",
+        "title": "Refresh Coding Plan Quota",
+        "category": "ZAI"
+      },
+      {
+        "command": "zai.session.export",
+        "title": "Export Chat to Markdown",
+        "category": "ZAI"
       }
     ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "zai",
+          "title": "ZAI",
+          "icon": "icons/zai.svg"
+        }
+      ]
+    },
+    "views": {
+      "zai": [
+        {
+          "type": "webview",
+          "id": "zai.chatView",
+          "name": "Chat",
+          "icon": "$(comment-discussion)"
+        }
+      ]
+    },
     "configuration": {
-      "title": "ZAI Autocomplete",
+      "title": "ZAI",
       "properties": {
         "zaiAutocomplete.enabled": {
           "type": "boolean",
@@ -82,6 +167,7 @@
         "zaiAutocomplete.model": {
           "type": "string",
           "enum": [
+            "glm-5.4",
             "glm-5.3-flash",
             "glm-5.3",
             "glm-5.3-flashx",
@@ -178,6 +264,169 @@
           "type": "boolean",
           "default": true,
           "description": "Show the GLM status bar item."
+        },
+        "zaiAutocomplete.models.fast": {
+          "type": "string",
+          "default": "glm-5.3-flash",
+          "description": "Model for quick jobs: session titles, summaries, custom prompts."
+        },
+        "zaiAutocomplete.models.chat": {
+          "type": "string",
+          "default": "glm-5.3",
+          "description": "Model for chat in Ask mode."
+        },
+        "zaiAutocomplete.models.agent": {
+          "type": "string",
+          "default": "glm-5.3",
+          "description": "Model for Agent mode. Tool calling wants the stronger model."
+        },
+        "zaiAutocomplete.chat.thinkingAsk": {
+          "type": "boolean",
+          "default": false,
+          "description": "Let the model think before answering in Ask mode. Slower, sometimes better."
+        },
+        "zaiAutocomplete.chat.thinkingAgent": {
+          "type": "boolean",
+          "default": true,
+          "description": "Let the model think in Agent mode."
+        },
+        "zaiAutocomplete.chat.maxSteps": {
+          "type": "integer",
+          "default": 25,
+          "minimum": 1,
+          "maximum": 200,
+          "description": "Tool rounds one turn may take before the loop stops."
+        },
+        "zaiAutocomplete.chat.contextBudgetTokens": {
+          "type": "integer",
+          "default": 100000,
+          "minimum": 8000,
+          "maximum": 1000000,
+          "description": "Conversation size that triggers compaction of older turns."
+        },
+        "zaiAutocomplete.chat.maxToolResultChars": {
+          "type": "integer",
+          "default": 20000,
+          "minimum": 1000,
+          "maximum": 400000,
+          "description": "Longest tool result handed to the model. Longer ones keep head and tail."
+        },
+        "zaiAutocomplete.chat.temperature": {
+          "type": "number",
+          "default": 0.3,
+          "minimum": 0,
+          "maximum": 2,
+          "description": "Sampling temperature for chat."
+        },
+        "zaiAutocomplete.chat.maxTokens": {
+          "type": "integer",
+          "default": 4096,
+          "minimum": 256,
+          "maximum": 32768,
+          "description": "Upper bound on generated tokens per model call."
+        },
+        "zaiAutocomplete.chat.timeoutMs": {
+          "type": "integer",
+          "default": 120000,
+          "minimum": 1000,
+          "maximum": 1200000,
+          "description": "Abort a model call after this many milliseconds without a chunk."
+        },
+        "zaiAutocomplete.agent.allowOutsideWorkspace": {
+          "type": "boolean",
+          "default": false,
+          "description": "Let the agent write outside the workspace folders."
+        },
+        "zaiAutocomplete.agent.commandDenylist": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Case-insensitive regex patterns for commands the agent may never run. Added to the built-in list."
+        },
+        "zaiAutocomplete.agent.commandAsklist": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Case-insensitive regex patterns for commands that should ask before running."
+        },
+        "zaiAutocomplete.agent.commandTimeoutMs": {
+          "type": "integer",
+          "default": 120000,
+          "minimum": 1000,
+          "maximum": 1800000,
+          "description": "Kill a command the agent ran after this long."
+        },
+        "zaiAutocomplete.index.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Keep a codebase index for codebase_search."
+        },
+        "zaiAutocomplete.index.maxFiles": {
+          "type": "integer",
+          "default": 10000,
+          "minimum": 100,
+          "maximum": 200000,
+          "description": "Most files the index holds."
+        },
+        "zaiAutocomplete.index.maxFileSizeKb": {
+          "type": "integer",
+          "default": 1024,
+          "minimum": 16,
+          "maximum": 10240,
+          "description": "Files larger than this are left out of the index."
+        },
+        "zaiAutocomplete.index.exclude": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Extra glob patterns for files the index should skip, on top of .gitignore and .zaiignore."
+        },
+        "zaiAutocomplete.index.secretPatterns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            ".env",
+            ".env.*",
+            "*.pem",
+            "*.key",
+            "*.p12",
+            "*.pfx",
+            "id_rsa*",
+            "id_ed25519*",
+            ".npmrc",
+            ".netrc",
+            "credentials",
+            "*.kdbx"
+          ],
+          "description": "Files the agent never reads or indexes."
+        },
+        "zaiAutocomplete.index.embeddings": {
+          "type": "boolean",
+          "default": true,
+          "description": "Add a local embedding model to the index for semantic search. The model downloads on first use."
+        },
+        "zaiAutocomplete.index.embeddingModel": {
+          "type": "string",
+          "default": "Xenova/all-MiniLM-L6-v2",
+          "description": "Hugging Face model id for local embeddings."
+        },
+        "zaiAutocomplete.web.searchEnabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Offer web_search and web_read, which use the Coding Plan's MCP servers."
+        },
+        "zaiAutocomplete.mcp.servers": {
+          "type": "object",
+          "default": {},
+          "description": "MCP servers to expose as tools, keyed by name: { command, args, env } for stdio or { url, headers } for HTTP."
         }
       }
     },
@@ -188,20 +437,72 @@
           "when": "scmProvider == git",
           "group": "navigation"
         }
+      ],
+      "editor/context": [
+        {
+          "command": "zai.edit.selection",
+          "when": "editorHasSelection",
+          "group": "zai@1"
+        },
+        {
+          "command": "zai.explain.selection",
+          "when": "editorHasSelection",
+          "group": "zai@2"
+        },
+        {
+          "command": "zai.addTests.selection",
+          "when": "editorHasSelection",
+          "group": "zai@3"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "zai.chat.openEditor",
+          "when": "view == zai.chatView",
+          "group": "navigation"
+        }
       ]
     }
   },
   "scripts": {
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
+    "build:ext": "esbuild src/extension.ts --bundle --platform=node --format=cjs --target=node20 --external:vscode --sourcemap --outfile=dist/extension.js",
+    "build:ext:release": "esbuild src/extension.ts --bundle --platform=node --format=cjs --target=node20 --external:vscode --sourcemap --minify --outfile=dist/extension.js",
+    "build:worker": "esbuild src/index/embedWorker.ts --bundle --platform=node --format=cjs --target=node20 --external:@huggingface/transformers --external:onnxruntime-node --outfile=dist/embedWorker.js",
+    "build:webview": "tsc -p ui/tsconfig.json && vite build --config ui/vite.config.ts",
+    "build": "npm run build:ext && npm run build:worker && npm run build:webview",
+    "watch:ext": "npm run build:ext -- --watch",
+    "watch:webview": "vite build --config ui/vite.config.ts --watch",
     "test": "npm run compile && node --test out/test/*.test.js",
+    "test:ui": "vitest run --config ui/vitest.config.ts",
     "package": "vsce package",
-    "vscode:prepublish": "npm run compile"
+    "vscode:prepublish": "npm run build:ext:release && npm run build:worker && npm run build:webview"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@vscode/codicons": "^0.0.46-24",
+    "dompurify": "^3.5.0",
+    "highlight.js": "^11.12.0",
+    "marked": "^18.3.0",
+    "zod": "^4.0.0"
   },
   "devDependencies": {
-    "@types/node": "^18.19.0",
-    "@types/vscode": "1.84.0",
+    "@testing-library/dom": "^10.4.0",
+    "@testing-library/react": "^16.3.0",
+    "@types/node": "^20.19.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@types/vscode": "1.95.0",
+    "@types/vscode-webview": "^1.57.0",
+    "@vitejs/plugin-react": "^5.0.0",
     "@vscode/vsce": "^3.1.0",
-    "typescript": "^5.4.5"
+    "esbuild": "^0.25.0",
+    "jsdom": "^26.0.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "typescript": "^5.4.5",
+    "vite": "^7.0.0",
+    "vitest": "^4.0.0"
   }
 }

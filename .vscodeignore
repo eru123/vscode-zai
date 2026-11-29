@@ -1,9 +1,13 @@
 .vscode/**
 src/**
 test/**
-out/test/**
+ui/**
+out/**
 node_modules/**
 .github/**
 .gitignore
 tsconfig.json
+package-lock.json
 **/*.map
+docs/**
+scripts/**
